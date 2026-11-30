@@ -5,20 +5,52 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs, promisify } from 'node:util';
 
 const invoke = promisify(execFile);
-const help = `Usage: intent [--json] [--host local] <command>
+const paging = '[--limit N] [--cursor TOKEN]';
+const promptInput = '(--prompt-file PATH | --stdin)';
+const promptHelp = 'Read up to 16 KiB from a file or pipe. Use non-secret prompts because intentd receives the text in process arguments.';
+const commandHelp = {
+  'host list': ['Show available hosts.'],
+  'workspace list': ['Find workspaces.', `[--query TEXT] ${paging}`, 'Search by title, ID, repository name, or branch.'],
+  'workspace show': ['Show workspace details.', 'WORKSPACE_ID'],
+  'agent list': ['List agents in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
+  'agent start': ['Start an agent with a prompt.', `--workspace WORKSPACE_ID ${promptInput} [--request-id ID]`,
+    `${promptHelp}\n--request-id protects agent creation only. Inspect the agent before retrying a start.`],
+  'agent send': ['Send a follow-up to an agent.', `AGENT_ID --workspace WORKSPACE_ID ${promptInput}`,
+    `Messages queue behind active work. ${promptHelp}`],
+  'agent result': ['Show the latest response preview.', 'AGENT_ID --workspace WORKSPACE_ID', 'The preview can include text from a turn in progress.'],
+  'note list': ['List notes in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
+};
 
-  host list
-  workspace list [--query TEXT] [--limit N] [--cursor TOKEN]
-  workspace show WORKSPACE_ID
-  agent list --workspace WORKSPACE_ID [--limit N] [--cursor TOKEN]
-  agent start --workspace WORKSPACE_ID (--prompt-file PATH | --stdin) [--request-id ID]
-  agent send AGENT_ID --workspace WORKSPACE_ID (--prompt-file PATH | --stdin)
-  agent result AGENT_ID --workspace WORKSPACE_ID
-  note list --workspace WORKSPACE_ID [--limit N] [--cursor TOKEN]
+const commandList = Object.entries(commandHelp)
+  .map(([name, [description]]) => `  ${name.padEnd(17)}${description}`).join('\n');
+const help = `Find workspaces and work with agents on your local Intent host.
 
-Requires a running local Intent daemon and intentd on PATH.
-Prompt text is passed to intentd in process arguments. Use non-secret prompts.
-The request ID protects agent creation only. Inspect the agent before retrying a start.`;
+Usage: intent [options] <command>
+
+Commands
+${commandList}
+
+Options
+  --json           Print machine-readable JSON.
+  --host local    Select the local host (default).
+  --version        Print the CLI version.
+  --help           Show help. Use intent <command> --help for command options.
+
+Examples
+  intent workspace list --query billing
+  intent agent start --workspace ws_123 --prompt-file brief.txt
+  printf '%s\\n' 'Include the test results.' | intent agent send ag_456 --workspace ws_123 --stdin
+
+Workspace and agent operations require a running local daemon and intentd on PATH.`;
+
+function formatHelp(positionals) {
+  const name = positionals.slice(0, 2).join(' ');
+  const entry = commandHelp[name];
+  if (!entry) return help;
+  const [description, syntax, details] = entry;
+  return [description, `Usage: intent ${name}${syntax ? ` ${syntax}` : ''} [--json]`, details]
+    .filter(Boolean).join('\n\n');
+}
 
 class CliError extends Error {
   constructor(code, message, exitCode) {
@@ -237,13 +269,13 @@ try {
   if (values.help || values.version || !args.length) {
     const { readFile } = await import('node:fs/promises');
     const { version } = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
-    const data = values.version ? { version } : { help };
+    const data = values.version ? { version } : { help: formatHelp(positionals) };
     console.log(json ? JSON.stringify({ schemaVersion: 1, host, data }) : Object.values(data)[0]);
   } else {
     if (host !== 'local') usage('This prototype supports only --host local.');
     const [group, action, id, ...extra] = positionals;
     const command = commands[`${group} ${action}`];
-    if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(help);
+    if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(formatHelp(positionals));
     for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
