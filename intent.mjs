@@ -32,9 +32,9 @@ ${commandList}
 
 Options
   --json           Print machine-readable JSON.
-  --host local    Select the local host (default).
+  --host local     Select the local host (default).
   --version        Print the CLI version.
-  --help           Show help. Use intent <command> --help for command options.
+  -h, --help       Show help for a group or command.
 
 Examples
   intent workspace list --query billing
@@ -46,7 +46,18 @@ Workspace and agent operations require a running local daemon and intentd on PAT
 function formatHelp(positionals) {
   const name = positionals.slice(0, 2).join(' ');
   const entry = commandHelp[name];
-  if (!entry) return help;
+  if (!entry) {
+    const [group] = positionals;
+    const subcommands = Object.entries(commandHelp)
+      .filter(([command]) => command.startsWith(`${group} `))
+      .map(([command, [description]]) => `  ${command.slice(group.length + 1).padEnd(9)}${description}`);
+    if (!subcommands.length) return help;
+    return [
+      `Usage: intent ${group} <command> [options]`,
+      `Commands\n${subcommands.join('\n')}`,
+      `Run intent ${group} <command> -h for command options.`,
+    ].join('\n\n');
+  }
   const [description, syntax, details] = entry;
   return [description, `Usage: intent ${name}${syntax ? ` ${syntax}` : ''} [--json]`, details]
     .filter(Boolean).join('\n\n');
@@ -296,7 +307,7 @@ try {
     args,
     allowPositionals: true,
     options: {
-      json: { type: 'boolean' }, help: { type: 'boolean' }, version: { type: 'boolean' },
+      json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean' },
       host: { type: 'string' }, query: { type: 'string' }, workspace: { type: 'string' },
       limit: { type: 'string' }, cursor: { type: 'string' },
       'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
