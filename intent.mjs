@@ -13,7 +13,13 @@ const promptHelp = 'Read up to 16 KiB from a file or pipe. Use non-secret prompt
 const commandHelp = {
   'host list': ['Show available hosts.'],
   'workspace list': ['Find workspaces.', `[--query TEXT] ${paging}`,
-    `Search by title, ID, repository name, or branch. Fetches up to ${workspaceListLimit} matches automatically. Use --limit for fewer results.`],
+    `Search by title, ID, repository name, or branch. Fetches up to ${workspaceListLimit} matches automatically. Use --limit for fewer results.
+
+  --group-by repo|state          Group the returned workspaces.
+  --sort title|repo|state|newest|oldest
+                                Sort the returned workspaces within each group.
+
+Example: intent workspace list --group-by repo --sort title`],
   'workspace show': ['Show workspace details.', 'WORKSPACE_ID'],
   'agent list': ['List agents in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
   'agent start': ['Start an agent with a prompt.', `--workspace WORKSPACE_ID ${promptInput} [--request-id ID]`,
@@ -109,6 +115,21 @@ function workspaceFields({ id, title, repositoryName, branch, status, displaySta
   return { id, title, repositoryName, branch, state: displayStatus ?? status, statusMessage };
 }
 
+const workspaceGroupFields = { repo: 'repositoryName', state: 'state' };
+const workspaceSortFields = { ...workspaceGroupFields, title: 'title', newest: 'createdAt', oldest: 'createdAt' };
+const workspaceCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+function compareWorkspaces(left, right, field, descending = false) {
+  if (!field) return 0;
+  const a = left[field];
+  const b = right[field];
+  if (!a || !b) return Number(!a) - Number(!b);
+  if (field === 'createdAt') {
+    return (Date.parse(a) - Date.parse(b)) * (descending ? -1 : 1) || 0;
+  }
+  return workspaceCollator.compare(a, b);
+}
+
 function agentFields({ id, name, status, turnInFlight }) {
   return { id, name, state: status, turnInFlight };
 }
@@ -156,8 +177,12 @@ async function sendPrompt(workspaceId, agentId, content) {
 const commands = {
   'host list': { read: async () => ({ hosts: [{ id: 'local', transport: 'local socket' }] }) },
   'workspace list': {
-    flags: ['query', 'limit', 'cursor'],
-    async read({ query, limit, cursor }) {
+    flags: ['query', 'limit', 'cursor', 'group-by', 'sort'],
+    async read({ query, limit, cursor, 'group-by': group, sort }) {
+      if (group !== undefined && !Object.hasOwn(workspaceGroupFields, group)) usage('--group-by must be repo or state.');
+      if (sort !== undefined && !Object.hasOwn(workspaceSortFields, sort)) {
+        usage('--sort must be title, repo, state, newest, or oldest.');
+      }
       const workspaces = [];
       let nextCursor = cursor;
       const seenCursors = new Set([cursor]);
@@ -170,7 +195,7 @@ const commands = {
         for (const row of page.workspaces) {
           const labels = [row.id, row.title, row.repositoryName, row.branch];
           if (!needle || labels.some(label => label?.toLowerCase().includes(needle))) {
-            workspaces.push(workspaceFields(row));
+            workspaces.push({ ...workspaceFields(row), createdAt: row.createdAt });
           }
         }
         if (page.nextToken && seenCursors.has(page.nextToken)) {
@@ -179,7 +204,12 @@ const commands = {
         nextCursor = page.nextToken;
         seenCursors.add(nextCursor);
       } while (nextCursor && workspaces.length < limit);
-      return { workspaces, nextCursor: nextCursor ?? null };
+      if (group || sort) {
+        workspaces.sort((a, b) =>
+          compareWorkspaces(a, b, workspaceGroupFields[group]) ||
+          compareWorkspaces(a, b, workspaceSortFields[sort], sort === 'newest'));
+      }
+      return { workspaces: workspaces.map(({ createdAt, ...workspace }) => workspace), nextCursor: nextCursor ?? null };
     },
   },
   'workspace show': {
@@ -285,11 +315,26 @@ function printWorkspaces(workspaces) {
   }
 }
 
-function print(data) {
+function print(data, groupBy) {
   const list = Object.values(data).find(Array.isArray);
   if (list) {
     if (!list.length) console.log('No matches on this page.');
-    else if (data.workspaces) printWorkspaces(data.workspaces);
+    else if (data.workspaces && groupBy) {
+      const field = workspaceGroupFields[groupBy];
+      const groups = new Map();
+      for (const workspace of data.workspaces) {
+        const key = workspace[field] || '';
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(workspace);
+      }
+      let separator = '';
+      for (const [key, workspaces] of groups) {
+        const heading = groupBy === 'state' ? clean(key).replaceAll('_', ' ') : clean(key);
+        console.log(`${separator}${heading || (groupBy === 'repo' ? 'No repository' : 'Unknown state')}`);
+        printWorkspaces(workspaces);
+        separator = '\n';
+      }
+    } else if (data.workspaces) printWorkspaces(data.workspaces);
     else {
       const columns = Object.keys(list[0]);
       const rows = [columns.map(key => key.toUpperCase()), ...list.map(row => columns.map(key => clean(row[key])))];
@@ -319,6 +364,7 @@ try {
       host: { type: 'string' }, query: { type: 'string' }, workspace: { type: 'string' },
       limit: { type: 'string' }, cursor: { type: 'string' },
       'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
+      'group-by': { type: 'string' }, sort: { type: 'string' },
     },
   });
   host = values.host ?? process.env.INTENT_HOST ?? 'local';
@@ -332,7 +378,7 @@ try {
     const [group, action, id, ...extra] = positionals;
     const command = commands[`${group} ${action}`];
     if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(formatHelp(positionals));
-    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id']) {
+    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
     if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
@@ -344,7 +390,7 @@ try {
     }
     const data = await command.read({ ...values, limit }, id);
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
-    else print(data);
+    else print(data, values['group-by']);
   }
 } catch (error) {
   const failure = error instanceof CliError ? error
