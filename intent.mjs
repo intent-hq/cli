@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
+import { createReadStream } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { parseArgs, promisify } from 'node:util';
 
 const invoke = promisify(execFile);
@@ -9,10 +11,14 @@ const help = `Usage: intent [--json] [--host local] <command>
   workspace list [--query TEXT] [--limit N] [--cursor TOKEN]
   workspace show WORKSPACE_ID
   agent list --workspace WORKSPACE_ID [--limit N] [--cursor TOKEN]
+  agent start --workspace WORKSPACE_ID (--prompt-file PATH | --stdin) [--request-id ID]
+  agent send AGENT_ID --workspace WORKSPACE_ID (--prompt-file PATH | --stdin)
   agent result AGENT_ID --workspace WORKSPACE_ID
   note list --workspace WORKSPACE_ID [--limit N] [--cursor TOKEN]
 
-Requires a running local Intent daemon and intentd on PATH.`;
+Requires a running local Intent daemon and intentd on PATH.
+Prompt text is passed to intentd in process arguments. Use non-secret prompts.
+The request ID protects agent creation only. Inspect the agent before retrying a start.`;
 
 class CliError extends Error {
   constructor(code, message, exitCode) {
@@ -59,6 +65,46 @@ function workspaceFields({ id, title, repositoryName, branch, status, displaySta
 
 function agentFields({ id, name, status, turnInFlight }) {
   return { id, name, state: status, turnInFlight };
+}
+
+async function readPrompt({ stdin, 'prompt-file': path }) {
+  if (Boolean(stdin) === Boolean(path)) usage('Choose one of --prompt-file or --stdin.');
+  if (stdin && process.stdin.isTTY) usage('Pipe a prompt into --stdin or use --prompt-file.');
+  const chunks = [];
+  let bytes = 0;
+  try {
+    for await (const chunk of stdin ? process.stdin : createReadStream(path)) {
+      bytes += chunk.length;
+      if (bytes > 16 * 1024) usage('Prompt must be at most 16 KiB.');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    usage('Could not read the prompt.');
+  }
+  const prompt = Buffer.concat(chunks).toString('utf8');
+  if (!prompt.trim()) usage('Prompt must contain text.');
+  return prompt;
+}
+
+async function sendPrompt(workspaceId, agentId, content) {
+  const messageId = randomUUID();
+  try {
+    const result = await rpc('agent.sendMessage', { workspaceId, agentId, content, messageId });
+    if (result.success !== true) {
+      throw new CliError('operation_failed', 'The daemon did not accept the prompt.', 1);
+    }
+    return {
+      workspaceId, agentId, state: result.queued ? 'queued' : 'accepted',
+      messageId: result.queuedMessage?.id ?? result.messageId ?? messageId,
+      turnId: result.turnId,
+    };
+  } catch (error) {
+    const unknown = error.code === 'unavailable';
+    error.details = { workspaceId, agentId, messageId, submission: unknown ? 'unknown' : 'failed' };
+    if (unknown) error.message = 'Prompt delivery is unknown. Inspect the agent before sending again.';
+    throw error;
+  }
 }
 
 const commands = {
@@ -108,6 +154,38 @@ const commands = {
       return { ...agentFields(agent), preview: preview?.slice(0, 8000) ?? null, previewMayBeLive: true };
     },
   },
+  'agent start': {
+    flags: ['workspace', 'prompt-file', 'stdin', 'request-id'],
+    async read(values) {
+      const content = await readPrompt(values);
+      const workspaceId = values.workspace;
+      const requestId = values['request-id'] ?? randomUUID();
+      if (!requestId.trim()) usage('--request-id must contain text.');
+      let created;
+      try {
+        created = await rpc('agent.create', { workspaceId, idempotencyKey: requestId });
+      } catch (error) {
+        error.details = { workspaceId, requestId };
+        if (error.code === 'unavailable') {
+          error.message = 'Agent creation outcome is unknown. Inspect the workspace before retrying.';
+        }
+        throw error;
+      }
+      try {
+        return { ...await sendPrompt(workspaceId, created.agent.id, content), requestId };
+      } catch (error) {
+        error.details = { ...error.details, workspaceId, agentId: created.agent?.id, requestId };
+        throw error;
+      }
+    },
+  },
+  'agent send': {
+    flags: ['workspace', 'prompt-file', 'stdin'],
+    needsId: true,
+    async read(values, agentId) {
+      return sendPrompt(values.workspace, agentId, await readPrompt(values));
+    },
+  },
   'note list': {
     flags: ['workspace', 'limit', 'cursor'],
     async read({ workspace, limit, cursor }) {
@@ -152,6 +230,7 @@ try {
       json: { type: 'boolean' }, help: { type: 'boolean' }, version: { type: 'boolean' },
       host: { type: 'string' }, query: { type: 'string' }, workspace: { type: 'string' },
       limit: { type: 'string' }, cursor: { type: 'string' },
+      'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
     },
   });
   host = values.host ?? process.env.INTENT_HOST ?? 'local';
@@ -165,7 +244,7 @@ try {
     const [group, action, id, ...extra] = positionals;
     const command = commands[`${group} ${action}`];
     if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(help);
-    for (const flag of ['workspace', 'query', 'limit', 'cursor']) {
+    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
     if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
@@ -180,6 +259,13 @@ try {
     : error.code?.startsWith('ERR_PARSE_ARGS') ? new CliError('usage', error.message, 2)
       : new CliError('operation_failed', 'Unexpected CLI failure.', 1);
   process.exitCode = failure.exitCode;
-  if (json) console.log(JSON.stringify({ schemaVersion: 1, host, error: { code: failure.code, message: failure.message } }));
-  else console.error(failure.message.split('\n').map(clean).join('\n'));
+  if (json) console.log(JSON.stringify({ schemaVersion: 1, host, error: {
+    code: failure.code, message: failure.message, details: failure.details,
+  } }));
+  else {
+    console.error(failure.message.split('\n').map(clean).join('\n'));
+    for (const [key, value] of Object.entries(failure.details ?? {})) {
+      if (value != null) console.error(`${key}: ${clean(value)}`);
+    }
+  }
 }
