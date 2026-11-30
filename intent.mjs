@@ -24,8 +24,10 @@ Example: intent workspace list --group-by repo --sort title`],
   'agent list': ['List agents in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
   'agent start': ['Start an agent with a prompt.', `--workspace WORKSPACE_ID ${promptInput} [--request-id ID]`,
     `${promptHelp}\n--request-id protects agent creation only. Inspect the agent before retrying a start.`],
-  'agent send': ['Send a follow-up to an agent.', `AGENT_ID --workspace WORKSPACE_ID ${promptInput}`,
-    `Messages queue behind active work. ${promptHelp}`],
+  'agent send': ['Send a follow-up to an agent.', 'AGENT_ID --workspace WORKSPACE_ID (MESSAGE | --prompt-file PATH | --stdin)',
+    `Messages queue behind active work. ${promptHelp}
+
+Example: intent agent send ag_456 --workspace ws_123 "Include the test results."`],
   'agent result': ['Show the latest response preview.', 'AGENT_ID --workspace WORKSPACE_ID', 'The preview can include text from a turn in progress.'],
   'note list': ['List notes in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
   'note show': ['Read a workspace note.', 'NOTE_ID --workspace WORKSPACE_ID [--offset BYTES]',
@@ -136,8 +138,14 @@ function agentFields({ id, name, status, turnInFlight }) {
   return { id, name, state: status, turnInFlight };
 }
 
-async function readPrompt({ stdin, 'prompt-file': path }) {
-  if (Boolean(stdin) === Boolean(path)) usage('Choose one of --prompt-file or --stdin.');
+async function readPrompt({ stdin, 'prompt-file': path }, message) {
+  if (message !== undefined) {
+    if (stdin || path !== undefined) usage('Choose one of MESSAGE, --prompt-file, or --stdin.');
+    if (!message.trim()) usage('Prompt must contain text.');
+    if (Buffer.byteLength(message) > 16 * 1024) usage('Prompt must be at most 16 KiB.');
+    return message;
+  }
+  if (Boolean(stdin) === Boolean(path)) usage('Choose one prompt input. Run the command with -h for options.');
   if (stdin && process.stdin.isTTY) usage('Pipe a prompt into --stdin or use --prompt-file.');
   const chunks = [];
   let bytes = 0;
@@ -265,8 +273,9 @@ const commands = {
   'agent send': {
     flags: ['workspace', 'prompt-file', 'stdin'],
     needsId: true,
-    async read(values, agentId) {
-      return sendPrompt(values.workspace, agentId, await readPrompt(values));
+    acceptsMessage: true,
+    async read(values, agentId, message) {
+      return sendPrompt(values.workspace, agentId, await readPrompt(values, message));
     },
   },
   'note list': {
@@ -397,9 +406,10 @@ try {
     console.log(json ? JSON.stringify({ schemaVersion: 1, host, data }) : Object.values(data)[0]);
   } else {
     if (host !== 'local') usage('This prototype supports only --host local.');
-    const [group, action, id, ...extra] = positionals;
+    const [group, action, id, message, ...extra] = positionals;
     const command = commands[`${group} ${action}`];
-    if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(formatHelp(positionals));
+    if (!command || Boolean(id) !== Boolean(command.needsId) ||
+        (message !== undefined && !command.acceptsMessage) || extra.length) usage(formatHelp(positionals));
     for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort', 'offset']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
@@ -410,7 +420,7 @@ try {
     if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
       usage(`--limit must be an integer from 1 to ${maxLimit}.`);
     }
-    const data = await command.read({ ...values, limit }, id);
+    const data = await command.read({ ...values, limit }, id, message);
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
     else print(data, values['group-by'], `${group} ${action}`);
   }
