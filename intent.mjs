@@ -233,17 +233,54 @@ function clean(value) {
   return String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ');
 }
 
+function printWorkspaces(workspaces) {
+  const width = process.stdout.columns || 80;
+  const rows = workspaces.map(({ title, id, state }) => [
+    clean(id), clean(state).replaceAll('_', ' '), clean(title) || 'Untitled workspace',
+  ]);
+  const idWidth = Math.max(2, ...rows.map(([id]) => id.length));
+  const stateWidth = Math.max(5, ...rows.map(([, state]) => state.length));
+  const titleWidth = width - idWidth - stateWidth - 4;
+  if (titleWidth < 16) {
+    for (const [id, state, title] of rows) {
+      console.log(`${title}\n  ${id}${state ? ` · ${state}` : ''}\n`);
+    }
+    return;
+  }
+
+  const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  console.log(`${'ID'.padEnd(idWidth)}  ${'STATE'.padEnd(stateWidth)}  WORKSPACE`);
+  for (const [id, state, title] of rows) {
+    let text = '';
+    let columns = 0;
+    for (const { segment } of graphemes.segment(title)) {
+      const cells = /^[ -~]$/.test(segment) ? 1 : 2;
+      if (columns + cells >= titleWidth) {
+        text += '…';
+        break;
+      }
+      text += segment;
+      columns += cells;
+    }
+    console.log(`${id.padEnd(idWidth)}  ${state.padEnd(stateWidth)}  ${text}`);
+  }
+}
+
 function print(data) {
   const list = Object.values(data).find(Array.isArray);
   if (list) {
     if (!list.length) console.log('No matches on this page.');
+    else if (data.workspaces) printWorkspaces(data.workspaces);
     else {
       const columns = Object.keys(list[0]);
       const rows = [columns.map(key => key.toUpperCase()), ...list.map(row => columns.map(key => clean(row[key])))];
       const widths = columns.map((_, index) => Math.max(...rows.map(row => row[index].length)));
       for (const row of rows) console.log(row.map((value, index) => value.padEnd(widths[index])).join('  ').trimEnd());
     }
-    if (data.nextCursor) console.log(`Next cursor: ${clean(data.nextCursor)}`);
+    if (data.nextCursor) {
+      if (data.workspaces) console.log('\nMore workspaces available. Use --json to get the next cursor.');
+      else console.log(`Next cursor: ${clean(data.nextCursor)}`);
+    }
     return;
   }
   for (const [label, value] of Object.entries(data)) {
