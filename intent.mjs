@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs, promisify } from 'node:util';
 
 const invoke = promisify(execFile);
@@ -28,7 +29,8 @@ Example: intent workspace list --group-by repo --sort title`],
     `Messages queue behind active work. ${promptHelp}
 
 Example: intent agent send ag_456 --workspace ws_123 "Include the test results."`],
-  'agent result': ['Show the latest response preview.', 'AGENT_ID --workspace WORKSPACE_ID', 'The preview can include text from a turn in progress.'],
+  'agent result': ['Show an agent response.', 'AGENT_ID --workspace WORKSPACE_ID [--wait] [--timeout SECONDS]',
+    'Use --wait for the latest persisted response after active and queued work settles. The default wait timeout is 300 seconds.'],
   'note list': ['List notes in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
   'note show': ['Read a workspace note.', 'NOTE_ID --workspace WORKSPACE_ID [--offset BYTES]',
     'Shows up to 64 KiB of Markdown. If more text is available, use the reported offset to continue.'],
@@ -88,10 +90,10 @@ function usage(message) {
   throw new CliError('usage', message, 2);
 }
 
-async function rpc(method, params) {
+async function rpc(method, params, timeout = 15000) {
   try {
     const { stdout } = await invoke('intentd', ['call', method, '--params', JSON.stringify(params)], {
-      timeout: 15000,
+      timeout,
       maxBuffer: 8 * 1024 * 1024,
     });
     return JSON.parse(stdout);
@@ -111,7 +113,11 @@ async function rpc(method, params) {
     if (fault && fault.data?.code !== 'daemon-not-ready') {
       throw new CliError('operation_failed', fault.message ?? 'The daemon rejected the request.', 1);
     }
-    throw new CliError('unavailable', 'Could not read from the local Intent daemon. Check intentd status.', 4);
+    const cause = /(?:Operation not permitted|Permission denied|Connection refused|No such file or directory|Access is denied)/i
+      .exec(error.stderr ?? '')?.[0];
+    const failure = new CliError('unavailable', 'Could not reach the local Intent daemon. Check intentd status.', 4);
+    if (cause) failure.details = { cause };
+    throw failure;
   }
 }
 
@@ -178,10 +184,47 @@ async function sendPrompt(workspaceId, agentId, content) {
     };
   } catch (error) {
     const unknown = error.code === 'unavailable';
-    error.details = { workspaceId, agentId, messageId, submission: unknown ? 'unknown' : 'failed' };
+    error.details = { ...error.details, workspaceId, agentId, messageId, submission: unknown ? 'unknown' : 'failed' };
     if (unknown) error.message = 'Prompt delivery is unknown. Inspect the agent before sending again.';
     throw error;
   }
+}
+
+async function waitForResult(params, timeout) {
+  const deadline = performance.now() + timeout * 1000;
+  const timedOut = () => new CliError('wait_timeout', 'Timed out waiting for a completed agent response.', 1);
+  async function read(method, options = {}) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw timedOut();
+    try {
+      return await rpc(method, { ...params, ...options }, Math.min(15000, remaining));
+    } catch (error) {
+      if (performance.now() >= deadline) throw timedOut();
+      throw error;
+    }
+  }
+  while (performance.now() < deadline) {
+    const { queueLength } = await read('agent.getQueue', { limit: 1 });
+    const { agent } = await read('agent.get');
+    if (['failed', 'error', 'interrupted', 'cancelled'].includes(agent.status)) {
+      throw new CliError('turn_failed', `Agent turn ended with status ${agent.status}.`, 1);
+    }
+    if (queueLength === 0 && agent.turnInFlight === false) {
+      const history = await read('agent.getConversation', { limit: 2 });
+      const latest = history.messages.slice().reverse().find(row => ['user', 'assistant'].includes(row.role));
+      if (history.turnInFlight === false && latest?.role === 'assistant') {
+        if (latest.metadata?.interruptReason || latest.metadata?.finishReason) {
+          throw new CliError('turn_failed', 'The latest agent response ended abnormally.', 1);
+        }
+        const response = (latest.contentBlocks ?? [])
+          .filter(block => block.type === 'text').map(block => block.text).join('\n');
+        return { ...agentFields(agent), messageId: latest.id, response };
+      }
+    }
+    const remaining = deadline - performance.now();
+    if (remaining > 0) await delay(Math.min(1000, remaining));
+  }
+  throw timedOut();
 }
 
 const commands = {
@@ -237,9 +280,15 @@ const commands = {
     },
   },
   'agent result': {
-    flags: ['workspace'],
+    flags: ['workspace', 'wait', 'timeout'],
     needsId: true,
-    async read({ workspace }, agentId) {
+    async read({ workspace, wait, timeout }, agentId) {
+      if (timeout !== undefined && !wait) usage('--timeout requires --wait.');
+      if (wait) {
+        const seconds = Number(timeout ?? 300);
+        if (!Number.isSafeInteger(seconds) || seconds < 1) usage('--timeout must be a positive number of seconds.');
+        return waitForResult({ workspaceId: workspace, agentId }, seconds);
+      }
       const { agent } = await rpc('agent.get', { workspaceId: workspace, agentId });
       const preview = typeof agent.lastAgentResponse === 'string' ? agent.lastAgentResponse : null;
       return { ...agentFields(agent), preview: preview?.slice(0, 8000) ?? null, previewMayBeLive: true };
@@ -256,7 +305,7 @@ const commands = {
       try {
         created = await rpc('agent.create', { workspaceId, idempotencyKey: requestId });
       } catch (error) {
-        error.details = { workspaceId, requestId };
+        error.details = { ...error.details, workspaceId, requestId };
         if (error.code === 'unavailable') {
           error.message = 'Agent creation outcome is unknown. Inspect the workspace before retrying.';
         }
@@ -341,6 +390,10 @@ function printWorkspaces(workspaces) {
 }
 
 function print(data, groupBy, commandName) {
+  if (commandName === 'agent result' && Object.hasOwn(data, 'response')) {
+    console.log(data.response.split('\n').map(clean).join('\n'));
+    return;
+  }
   if (commandName === 'note show') {
     console.log(`${clean(data.title)}\n\n${data.content.split('\n').map(line => line.split('\t').map(clean).join('\t')).join('\n')}`);
     if (data.nextContentOffset !== null) console.error(`\nMore content available. Continue with --offset ${data.nextContentOffset}.`);
@@ -396,6 +449,7 @@ try {
       'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
       'group-by': { type: 'string' }, sort: { type: 'string' },
       offset: { type: 'string' },
+      wait: { type: 'boolean' }, timeout: { type: 'string' },
     },
   });
   host = values.host ?? process.env.INTENT_HOST ?? 'local';
@@ -410,7 +464,7 @@ try {
     const command = commands[`${group} ${action}`];
     if (!command || Boolean(id) !== Boolean(command.needsId) ||
         (message !== undefined && !command.acceptsMessage) || extra.length) usage(formatHelp(positionals));
-    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort', 'offset']) {
+    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort', 'offset', 'wait', 'timeout']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
     if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
