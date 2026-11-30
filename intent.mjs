@@ -28,6 +28,8 @@ Example: intent workspace list --group-by repo --sort title`],
     `Messages queue behind active work. ${promptHelp}`],
   'agent result': ['Show the latest response preview.', 'AGENT_ID --workspace WORKSPACE_ID', 'The preview can include text from a turn in progress.'],
   'note list': ['List notes in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
+  'note show': ['Read a workspace note.', 'NOTE_ID --workspace WORKSPACE_ID [--offset BYTES]',
+    'Shows up to 64 KiB of Markdown. If more text is available, use the reported offset to continue.'],
 };
 
 const commandList = Object.entries(commandHelp)
@@ -276,6 +278,20 @@ const commands = {
       return { notes: notes.map(({ id, title }) => ({ id, title })), nextCursor: nextToken ?? null };
     },
   },
+  'note show': {
+    flags: ['workspace', 'offset'],
+    needsId: true,
+    async read({ workspace, offset }, noteId) {
+      const contentOffset = offset === undefined ? undefined : Number(offset);
+      if (offset !== undefined && (!/^\d+$/.test(offset) || !Number.isSafeInteger(contentOffset) || contentOffset < 1)) {
+        usage('--offset must be a positive byte offset.');
+      }
+      const { note } = await rpc('note.get', {
+        workspaceId: workspace, noteId, maxContentBytes: 65536, contentOffset,
+      });
+      return { id: note.id, title: note.title, content: note.content, nextContentOffset: note.nextContentOffset ?? null };
+    },
+  },
 };
 
 function clean(value) {
@@ -315,7 +331,12 @@ function printWorkspaces(workspaces) {
   }
 }
 
-function print(data, groupBy) {
+function print(data, groupBy, commandName) {
+  if (commandName === 'note show') {
+    console.log(`${clean(data.title)}\n\n${data.content.split('\n').map(line => line.split('\t').map(clean).join('\t')).join('\n')}`);
+    if (data.nextContentOffset !== null) console.error(`\nMore content available. Continue with --offset ${data.nextContentOffset}.`);
+    return;
+  }
   const list = Object.values(data).find(Array.isArray);
   if (list) {
     if (!list.length) console.log('No matches on this page.');
@@ -365,6 +386,7 @@ try {
       limit: { type: 'string' }, cursor: { type: 'string' },
       'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
       'group-by': { type: 'string' }, sort: { type: 'string' },
+      offset: { type: 'string' },
     },
   });
   host = values.host ?? process.env.INTENT_HOST ?? 'local';
@@ -378,7 +400,7 @@ try {
     const [group, action, id, ...extra] = positionals;
     const command = commands[`${group} ${action}`];
     if (!command || Boolean(id) !== Boolean(command.needsId) || extra.length) usage(formatHelp(positionals));
-    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort']) {
+    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort', 'offset']) {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
     if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
@@ -390,7 +412,7 @@ try {
     }
     const data = await command.read({ ...values, limit }, id);
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
-    else print(data, values['group-by']);
+    else print(data, values['group-by'], `${group} ${action}`);
   }
 } catch (error) {
   const failure = error instanceof CliError ? error
