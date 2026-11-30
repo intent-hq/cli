@@ -1,0 +1,9 @@
+{
+  "name": "@intent-hq/cli",
+  "version": "0.0.0-prototype",
+  "private": true,
+  "description": "Local read-only Intent CLI prototype",
+  "bin": { "intent": "intent.mjs" },
+  "files": ["intent.mjs"],
+  "engines": { "node": ">=20" }
+}
