@@ -6,11 +6,14 @@ import { parseArgs, promisify } from 'node:util';
 
 const invoke = promisify(execFile);
 const paging = '[--limit N] [--cursor TOKEN]';
+const workspaceListLimit = 1000;
+const pageLimit = 100;
 const promptInput = '(--prompt-file PATH | --stdin)';
 const promptHelp = 'Read up to 16 KiB from a file or pipe. Use non-secret prompts because intentd receives the text in process arguments.';
 const commandHelp = {
   'host list': ['Show available hosts.'],
-  'workspace list': ['Find workspaces.', `[--query TEXT] ${paging}`, 'Search by title, ID, repository name, or branch.'],
+  'workspace list': ['Find workspaces.', `[--query TEXT] ${paging}`,
+    `Search by title, ID, repository name, or branch. Fetches up to ${workspaceListLimit} matches automatically. Use --limit for fewer results.`],
   'workspace show': ['Show workspace details.', 'WORKSPACE_ID'],
   'agent list': ['List agents in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
   'agent start': ['Start an agent with a prompt.', `--workspace WORKSPACE_ID ${promptInput} [--request-id ID]`,
@@ -157,20 +160,25 @@ const commands = {
     async read({ query, limit, cursor }) {
       const workspaces = [];
       let nextCursor = cursor;
+      const seenCursors = new Set([cursor]);
       const needle = query?.toLowerCase();
       do {
-        const page = await rpc('workspace.list', { limit: limit - workspaces.length, nextToken: nextCursor });
+        const page = await rpc('workspace.list', {
+          limit: Math.min(pageLimit, limit - workspaces.length),
+          nextToken: nextCursor,
+        });
         for (const row of page.workspaces) {
           const labels = [row.id, row.title, row.repositoryName, row.branch];
           if (!needle || labels.some(label => label?.toLowerCase().includes(needle))) {
             workspaces.push(workspaceFields(row));
           }
         }
-        if (page.nextToken && page.nextToken === nextCursor) {
+        if (page.nextToken && seenCursors.has(page.nextToken)) {
           throw new CliError('operation_failed', 'The workspace cursor did not advance.', 1);
         }
         nextCursor = page.nextToken;
-      } while (needle && nextCursor && workspaces.length < limit);
+        seenCursors.add(nextCursor);
+      } while (nextCursor && workspaces.length < limit);
       return { workspaces, nextCursor: nextCursor ?? null };
     },
   },
@@ -328,8 +336,12 @@ try {
       if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
     }
     if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
-    const limit = Number(values.limit ?? 20);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) usage('--limit must be an integer from 1 to 100.');
+    const isWorkspaceList = group === 'workspace' && action === 'list';
+    const maxLimit = isWorkspaceList ? workspaceListLimit : pageLimit;
+    const limit = Number(values.limit ?? (isWorkspaceList ? workspaceListLimit : 20));
+    if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+      usage(`--limit must be an integer from 1 to ${maxLimit}.`);
+    }
     const data = await command.read({ ...values, limit }, id);
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
     else print(data);
