@@ -1,44 +1,88 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
-import { parseArgs, promisify } from 'node:util';
+import { parseArgs } from 'node:util';
+import { CliError, clean, usage } from './errors.mjs';
+import { DaemonClient, resolveSocketPath } from './transport.mjs';
+import {
+  PAGE_LIMIT,
+  WORKSPACE_LIST_LIMIT,
+  listWorkspacePages,
+  resolveWorkspace,
+  workspaceFields,
+} from './context.mjs';
+import {
+  agentFields,
+  captureWaitBaseline,
+  extractAgentAttention,
+  formatConversationEntries,
+  sendPrompt,
+  waitForResult,
+} from './agent.mjs';
+import { print, workspaceGroupFields } from './format.mjs';
 
-const invoke = promisify(execFile);
-const paging = '[--limit N] [--cursor TOKEN]';
-const workspaceListLimit = 1000;
-const pageLimit = 100;
-const promptInput = '(--prompt-file PATH | --stdin)';
-const promptHelp = 'Read up to 16 KiB from a file or pipe. Use non-secret prompts because intentd receives the text in process arguments.';
+const MAX_TEXT_BYTES = 512 * 1024;
+const PAGING = '[--limit N] [--cursor TOKEN]';
+const TASK_STATUSES = new Set([
+  'not_started', 'waiting', 'discussion_needed', 'blocked',
+  'in_progress', 'review_required', 'complete', 'cancelled',
+]);
+const WORKSPACE_SORT_FIELDS = {
+  ...workspaceGroupFields,
+  title: 'title',
+  newest: 'createdAt',
+  oldest: 'createdAt',
+};
+const workspaceCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 const commandHelp = {
+  status: ['Show current workspace overview.', '[--workspace ID]',
+    'Infers the workspace from the current directory or INTENT_WORKSPACE when --workspace is omitted.'],
+  inbox: ['Show agents and workspaces waiting on you.', '[--limit N]',
+    'Lists pending questions, blockers, proposals, workspaces needing attention, and active streams.'],
+  search: ['Search notes and agent transcripts.', 'QUERY [--workspace ID] [--type all|notes|messages] [--limit N]',
+    'Searches across all workspaces by default, softly boosting the current workspace when detected.'],
+  spec: ['Read the workspace Spec note.', '[--workspace ID] [--offset BYTES]',
+    'Shortcut for intent note show spec.'],
   'host list': ['Show available hosts.'],
-  'workspace list': ['Find workspaces.', `[--query TEXT] ${paging}`,
-    `Search by title, ID, repository name, or branch. Fetches up to ${workspaceListLimit} matches automatically. Use --limit for fewer results.
+  'workspace list': ['Find workspaces.', `[--query TEXT] [--state STATE] [--repo NAME] [--active] ${PAGING}`,
+    `Search by title, ID, repository name, or branch. Fetches full daemon pages up to ${WORKSPACE_LIST_LIMIT} matches.
 
+  --active                       Exclude archived workspaces.
+  --state STATE                  Filter by display state or status (e.g. in_progress, active, archived).
+  --repo NAME                    Filter by repository name (substring match).
   --group-by repo|state          Group the returned workspaces.
   --sort title|repo|state|newest|oldest
-                                Sort the returned workspaces within each group.
-
-Example: intent workspace list --group-by repo --sort title`],
-  'workspace show': ['Show workspace details.', 'WORKSPACE_ID'],
-  'agent list': ['List agents in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
-  'agent start': ['Start an agent with a prompt.', `--workspace WORKSPACE_ID ${promptInput} [--request-id ID]`,
-    `${promptHelp}\n--request-id protects agent creation only. Inspect the agent before retrying a start.`],
-  'agent send': ['Send a follow-up to an agent.', 'AGENT_ID --workspace WORKSPACE_ID (MESSAGE | --prompt-file PATH | --stdin)',
-    `Messages queue behind active work. ${promptHelp}
-
-Example: intent agent send ag_456 --workspace ws_123 "Include the test results."`],
-  'agent result': ['Show an agent response.', 'AGENT_ID --workspace WORKSPACE_ID [--wait] [--timeout SECONDS]',
-    'Use --wait for the latest persisted response after active and queued work settles. The default wait timeout is 300 seconds.'],
-  'note list': ['List notes in a workspace.', `--workspace WORKSPACE_ID ${paging}`],
-  'note show': ['Read a workspace note.', 'NOTE_ID --workspace WORKSPACE_ID [--offset BYTES]',
-    'Shows up to 64 KiB of Markdown. If more text is available, use the reported offset to continue.'],
+                                 Sort workspaces within each group.`],
+  'workspace show': ['Show workspace details.', '[WORKSPACE_ID]',
+    'Infers the workspace from the current directory or INTENT_WORKSPACE when WORKSPACE_ID is omitted.'],
+  'workspace create': ['Create a workspace for a local repo.', '--repo-path PATH [--title TEXT] [--base REF] [--branch NAME] [--prompt TEXT]'],
+  'workspace archive': ['Archive a workspace and stop active work.', '[WORKSPACE_ID]'],
+  'agent list': ['List agents in a workspace.', `[--workspace ID] ${PAGING}`],
+  'agent start': ['Start an agent with a prompt.', '[MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--specialist ID] [--model NAME] [--provider NAME] [--effort LEVEL] [--name NAME] [--request-id ID] [--wait] [--timeout SECONDS]',
+    'Sends prompt text directly over the local socket (up to 512 KiB). Use --wait to return the completed response or attention state.'],
+  'agent send': ['Send a follow-up to an agent.', 'AGENT_ID [MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--wait] [--timeout SECONDS]',
+    'Messages queue behind active work. With --wait, waits for a new response after this send settles.'],
+  'agent result': ['Show an agent response or wait for completion.', 'AGENT_ID [--workspace ID] [--wait] [--timeout SECONDS] [--after-message-id ID]',
+    'With --wait, returns the persisted response and surfaces pending questions, blockers, proposals, or completion reports.'],
+  'agent logs': ['Show recent conversation messages.', 'AGENT_ID [--workspace ID] [--limit N] [--tools]'],
+  'agent stop': ['Stop an active agent.', 'AGENT_ID [--workspace ID]'],
+  'note list': ['List notes in a workspace.', `[--workspace ID] ${PAGING}`],
+  'note show': ['Read a workspace note.', 'NOTE_ID [--workspace ID] [--offset BYTES]',
+    'Shows up to 64 KiB of Markdown. Use --offset to continue.'],
+  'note add': ['Append content to a workspace note.', 'NOTE_ID [TEXT] [--workspace ID] [--file PATH | --stdin] [--heading TEXT] [--position end|start]'],
+  'task list': ['List task notes in a workspace.', `[--workspace ID] [--status STATUS] ${PAGING}`],
+  'task update': ['Update a task note status.', 'TASK_ID --status STATUS [--workspace ID]',
+    `Valid statuses: ${[...TASK_STATUSES].join(', ')}.`],
+  'script list': ['List scripts in a workspace.', `[--workspace ID] ${PAGING}`],
+  'script logs': ['Show recent output of a script.', 'SCRIPT_ID [--workspace ID] [--lines N]'],
 };
 
 const commandList = Object.entries(commandHelp)
-  .map(([name, [description]]) => `  ${name.padEnd(17)}${description}`).join('\n');
-const help = `Find workspaces and work with agents on your local Intent host.
+  .map(([name, [description]]) => `  ${name.padEnd(19)}${description}`).join('\n');
+
+const rootHelp = `Work with Intent workspaces, agents, notes, tasks, and scripts from your terminal.
 
 Usage: intent [options] <command>
 
@@ -48,86 +92,42 @@ ${commandList}
 Options
   --json           Print machine-readable JSON.
   --host local     Select the local host (default).
+  --workspace ID   Override workspace (defaults to INTENT_WORKSPACE or current worktree).
   --version        Print the CLI version.
   -h, --help       Show help for a group or command.
 
 Examples
-  intent workspace list --query billing
-  intent agent start --workspace ws_123 --prompt-file brief.txt
-  printf '%s\\n' 'Include the test results.' | intent agent send ag_456 --workspace ws_123 --stdin
+  intent status
+  intent inbox
+  intent agent start "Summarize failing tests" --wait
+  intent search "sqlite migration"
 
-Workspace and agent operations require a running local daemon and intentd on PATH.`;
+Local commands connect directly to the Intent daemon socket ($INTENTD_SOCKET or default data dir).`;
 
 function formatHelp(positionals) {
-  const name = positionals.slice(0, 2).join(' ');
-  const entry = commandHelp[name];
-  if (!entry) {
-    const [group] = positionals;
-    const subcommands = Object.entries(commandHelp)
-      .filter(([command]) => command.startsWith(`${group} `))
-      .map(([command, [description]]) => `  ${command.slice(group.length + 1).padEnd(9)}${description}`);
-    if (!subcommands.length) return help;
-    return [
-      `Usage: intent ${group} <command> [options]`,
-      `Commands\n${subcommands.join('\n')}`,
-      `Run intent ${group} <command> -h for command options.`,
-    ].join('\n\n');
+  const single = positionals[0];
+  const pair = positionals.slice(0, 2).join(' ');
+  const name = commandHelp[single] ? single : commandHelp[pair] ? pair : null;
+  if (!name) {
+    const group = single;
+    if (group) {
+      const subcommands = Object.entries(commandHelp)
+        .filter(([command]) => command.startsWith(`${group} `))
+        .map(([command, [description]]) => `  ${command.slice(group.length + 1).padEnd(10)}${description}`);
+      if (subcommands.length) {
+        return [
+          `Usage: intent ${group} <command> [options]`,
+          `Commands\n${subcommands.join('\n')}`,
+          `Run intent ${group} <command> -h for command options.`,
+        ].join('\n\n');
+      }
+    }
+    return rootHelp;
   }
-  const [description, syntax, details] = entry;
+  const [description, syntax, details] = commandHelp[name];
   return [description, `Usage: intent ${name}${syntax ? ` ${syntax}` : ''} [--json]`, details]
     .filter(Boolean).join('\n\n');
 }
-
-class CliError extends Error {
-  constructor(code, message, exitCode) {
-    super(message);
-    this.code = code;
-    this.exitCode = exitCode;
-  }
-}
-
-function usage(message) {
-  throw new CliError('usage', message, 2);
-}
-
-async function rpc(method, params, timeout = 15000) {
-  try {
-    const { stdout } = await invoke('intentd', ['call', method, '--params', JSON.stringify(params)], {
-      timeout,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    return JSON.parse(stdout);
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      throw new CliError('unavailable', 'Install Intent and make intentd available on PATH.', 4);
-    }
-    let fault;
-    try {
-      fault = JSON.parse(error.stderr ?? '');
-    } catch {
-      // Transport failures do not have a JSON-RPC error body.
-    }
-    if (fault?.code === -32003) {
-      throw new CliError('permission_denied', 'The daemon denied this operation.', 3);
-    }
-    if (fault && fault.data?.code !== 'daemon-not-ready') {
-      throw new CliError('operation_failed', fault.message ?? 'The daemon rejected the request.', 1);
-    }
-    const cause = /(?:Operation not permitted|Permission denied|Connection refused|No such file or directory|Access is denied)/i
-      .exec(error.stderr ?? '')?.[0];
-    const failure = new CliError('unavailable', 'Could not reach the local Intent daemon. Check intentd status.', 4);
-    if (cause) failure.details = { cause };
-    throw failure;
-  }
-}
-
-function workspaceFields({ id, title, repositoryName, branch, status, displayStatus, statusMessage }) {
-  return { id, title, repositoryName, branch, state: displayStatus ?? status, statusMessage };
-}
-
-const workspaceGroupFields = { repo: 'repositoryName', state: 'state' };
-const workspaceSortFields = { ...workspaceGroupFields, title: 'title', newest: 'createdAt', oldest: 'createdAt' };
-const workspaceCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 function compareWorkspaces(left, right, field, descending = false) {
   if (!field) return 0;
@@ -140,170 +140,373 @@ function compareWorkspaces(left, right, field, descending = false) {
   return workspaceCollator.compare(a, b);
 }
 
-function agentFields({ id, name, status, turnInFlight }) {
-  return { id, name, state: status, turnInFlight };
+function parsePositiveInt(raw, flagName, { max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!/^\d+$/.test(String(raw))) usage(`${flagName} must be a positive integer.`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) {
+    usage(max < Number.MAX_SAFE_INTEGER
+      ? `${flagName} must be an integer from 1 to ${max}.`
+      : `${flagName} must be a positive integer.`);
+  }
+  return n;
 }
 
-async function readPrompt({ stdin, 'prompt-file': path }, message) {
-  if (message !== undefined) {
-    if (stdin || path !== undefined) usage('Choose one of MESSAGE, --prompt-file, or --stdin.');
-    if (!message.trim()) usage('Prompt must contain text.');
-    if (Buffer.byteLength(message) > 16 * 1024) usage('Prompt must be at most 16 KiB.');
-    return message;
+async function readTextInput({ stdin, filePath, inlineText, label = 'Prompt', fileFlag = '--prompt-file' }) {
+  if (inlineText !== undefined) {
+    if (stdin || filePath !== undefined) usage(`Choose one of inline text, ${fileFlag}, or --stdin.`);
+    if (!inlineText.trim()) usage(`${label} must contain text.`);
+    if (Buffer.byteLength(inlineText) > MAX_TEXT_BYTES) usage(`${label} must be at most 512 KiB.`);
+    return inlineText;
   }
-  if (Boolean(stdin) === Boolean(path)) usage('Choose one prompt input. Run the command with -h for options.');
-  if (stdin && process.stdin.isTTY) usage('Pipe a prompt into --stdin or use --prompt-file.');
+  if (Boolean(stdin) === Boolean(filePath)) {
+    usage(`Provide inline text, ${fileFlag} PATH, or --stdin.`);
+  }
+  if (stdin && process.stdin.isTTY) usage(`Pipe text into --stdin or pass ${fileFlag}.`);
   const chunks = [];
   let bytes = 0;
   try {
-    for await (const chunk of stdin ? process.stdin : createReadStream(path)) {
+    for await (const chunk of stdin ? process.stdin : createReadStream(filePath)) {
       bytes += chunk.length;
-      if (bytes > 16 * 1024) usage('Prompt must be at most 16 KiB.');
+      if (bytes > MAX_TEXT_BYTES) usage(`${label} must be at most 512 KiB.`);
       chunks.push(chunk);
     }
   } catch (error) {
     if (error instanceof CliError) throw error;
-    usage('Could not read the prompt.');
+    usage(`Could not read ${label.toLowerCase()} from ${filePath ?? 'stdin'}.`);
   }
-  const prompt = Buffer.concat(chunks).toString('utf8');
-  if (!prompt.trim()) usage('Prompt must contain text.');
-  return prompt;
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text.trim()) usage(`${label} must contain text.`);
+  return text;
 }
 
-async function sendPrompt(workspaceId, agentId, content) {
-  const messageId = randomUUID();
+function parseWaitTimeout(values) {
+  if (values.timeout !== undefined && !values.wait) usage('--timeout requires --wait.');
+  if (!values.wait) return null;
+  return values.timeout === undefined ? 300 : parsePositiveInt(values.timeout, '--timeout');
+}
+
+async function tryInferWorkspaceId(client) {
   try {
-    const result = await rpc('agent.sendMessage', { workspaceId, agentId, content, messageId });
-    if (result.success !== true) {
-      throw new CliError('operation_failed', 'The daemon did not accept the prompt.', 1);
-    }
-    return {
-      workspaceId, agentId, state: result.queued ? 'queued' : 'accepted',
-      messageId: result.queuedMessage?.id ?? result.messageId ?? messageId,
-      turnId: result.turnId,
-    };
-  } catch (error) {
-    const unknown = error.code === 'unavailable';
-    error.details = { ...error.details, workspaceId, agentId, messageId, submission: unknown ? 'unknown' : 'failed' };
-    if (unknown) error.message = 'Prompt delivery is unknown. Inspect the agent before sending again.';
-    throw error;
+    const resolved = await resolveWorkspace(client, undefined);
+    return resolved.workspaceId;
+  } catch {
+    return null;
   }
-}
-
-async function waitForResult(params, timeout) {
-  const deadline = performance.now() + timeout * 1000;
-  const timedOut = () => new CliError('wait_timeout', 'Timed out waiting for a completed agent response.', 1);
-  async function read(method, options = {}) {
-    const remaining = Math.ceil(deadline - performance.now());
-    if (remaining <= 0) throw timedOut();
-    try {
-      return await rpc(method, { ...params, ...options }, Math.min(15000, remaining));
-    } catch (error) {
-      if (performance.now() >= deadline) throw timedOut();
-      throw error;
-    }
-  }
-  while (performance.now() < deadline) {
-    const { queueLength } = await read('agent.getQueue', { limit: 1 });
-    const { agent } = await read('agent.get');
-    if (['failed', 'error', 'interrupted', 'cancelled'].includes(agent.status)) {
-      throw new CliError('turn_failed', `Agent turn ended with status ${agent.status}.`, 1);
-    }
-    if (queueLength === 0 && agent.turnInFlight === false) {
-      const history = await read('agent.getConversation', { limit: 2 });
-      const latest = history.messages.slice().reverse().find(row => ['user', 'assistant'].includes(row.role));
-      if (history.turnInFlight === false && latest?.role === 'assistant') {
-        if (latest.metadata?.interruptReason || latest.metadata?.finishReason) {
-          throw new CliError('turn_failed', 'The latest agent response ended abnormally.', 1);
-        }
-        const response = (latest.contentBlocks ?? [])
-          .filter(block => block.type === 'text').map(block => block.text).join('\n');
-        return { ...agentFields(agent), messageId: latest.id, response };
-      }
-    }
-    const remaining = deadline - performance.now();
-    if (remaining > 0) await delay(Math.min(1000, remaining));
-  }
-  throw timedOut();
 }
 
 const commands = {
-  'host list': { read: async () => ({ hosts: [{ id: 'local', transport: 'local socket' }] }) },
-  'workspace list': {
-    flags: ['query', 'limit', 'cursor', 'group-by', 'sort'],
-    async read({ query, limit, cursor, 'group-by': group, sort }) {
-      if (group !== undefined && !Object.hasOwn(workspaceGroupFields, group)) usage('--group-by must be repo or state.');
-      if (sort !== undefined && !Object.hasOwn(workspaceSortFields, sort)) {
-        usage('--sort must be title, repo, state, newest, or oldest.');
-      }
-      const workspaces = [];
-      let nextCursor = cursor;
-      const seenCursors = new Set([cursor]);
-      const needle = query?.toLowerCase();
-      do {
-        const page = await rpc('workspace.list', {
-          limit: Math.min(pageLimit, limit - workspaces.length),
-          nextToken: nextCursor,
-        });
-        for (const row of page.workspaces) {
-          const labels = [row.id, row.title, row.repositoryName, row.branch];
-          if (!needle || labels.some(label => label?.toLowerCase().includes(needle))) {
-            workspaces.push({ ...workspaceFields(row), createdAt: row.createdAt });
-          }
-        }
-        if (page.nextToken && seenCursors.has(page.nextToken)) {
-          throw new CliError('operation_failed', 'The workspace cursor did not advance.', 1);
-        }
-        nextCursor = page.nextToken;
-        seenCursors.add(nextCursor);
-      } while (nextCursor && workspaces.length < limit);
-      if (group || sort) {
-        workspaces.sort((a, b) =>
-          compareWorkspaces(a, b, workspaceGroupFields[group]) ||
-          compareWorkspaces(a, b, workspaceSortFields[sort], sort === 'newest'));
-      }
-      return { workspaces: workspaces.map(({ createdAt, ...workspace }) => workspace), nextCursor: nextCursor ?? null };
+  status: {
+    flags: ['workspace'],
+    async run(client, values) {
+      const { workspaceId, source } = await resolveWorkspace(client, values.workspace);
+      const [{ workspace }, agentRes, taskRes, scriptRes] = await Promise.all([
+        client.rpc('workspace.get', { workspaceId }),
+        client.rpc('agent.list', { workspaceId, limit: 100 }),
+        client.rpc('task.list', { workspaceId, limit: 1 }).catch(() => null),
+        client.rpc('script.list', { workspaceId, limit: 50 }).catch(() => null),
+      ]);
+      const scripts = (scriptRes?.scripts ?? []).map(s => ({
+        id: s.id,
+        name: s.name,
+        mode: s.mode ?? null,
+        status: s.runtime?.status ?? s.status ?? 'idle',
+        detectedUrl: s.runtime?.detectedUrl ?? null,
+      }));
+      return {
+        workspaceSource: source,
+        workspace: workspaceFields(workspace),
+        tasks: taskRes?.stats ?? workspace.taskStats ?? null,
+        tokenUsage: workspace.tokenUsage?.totals ?? null,
+        agents: (agentRes.agents ?? []).map(agentFields),
+        scripts,
+      };
     },
   },
+
+  inbox: {
+    flags: ['limit'],
+    async run(client, { limit }) {
+      const [{ workspaces }, activeRes] = await Promise.all([
+        listWorkspacePages(client, { limit: WORKSPACE_LIST_LIMIT, filter: row => !row.archived }),
+        client.rpc('agent.listActive', {}).catch(() => ({ streams: [] })),
+      ]);
+
+      const attention = [];
+      const agentLimit = Math.min(limit, 50);
+
+      for (const ws of workspaces) {
+        if (attention.length >= agentLimit) break;
+        const { agents } = await client.rpc('agent.list', { workspaceId: ws.id, limit: 100 }).catch(() => ({ agents: [] }));
+        let addedAgentAttention = false;
+        for (const agent of agents ?? []) {
+          const att = extractAgentAttention(agent);
+          if (att.needsAttention) {
+            addedAgentAttention = true;
+            attention.push({
+              workspaceId: ws.id,
+              workspaceTitle: ws.title,
+              agentId: agent.id,
+              agentName: agent.name ?? null,
+              kind: att.kind,
+              detail: att.reason
+                ?? (att.pendingQuestionMessageId ? `Pending question (${att.pendingQuestionMessageId})` : null)
+                ?? (att.pendingProposalsCount ? `${att.pendingProposalsCount} pending proposal(s)` : null),
+            });
+          } else if (String(agent.status ?? '').toLowerCase() === 'error') {
+            addedAgentAttention = true;
+            attention.push({
+              workspaceId: ws.id,
+              workspaceTitle: ws.title,
+              agentId: agent.id,
+              agentName: agent.name ?? null,
+              kind: 'agent_error',
+              detail: 'Agent ended in error state',
+            });
+          }
+          if (attention.length >= agentLimit) break;
+        }
+        if (!addedAgentAttention && ws.attention && ws.attention !== 'none' && attention.length < agentLimit) {
+          attention.push({
+            workspaceId: ws.id,
+            workspaceTitle: ws.title,
+            agentId: null,
+            agentName: null,
+            kind: `workspace_${ws.attention}`,
+            detail: ws.statusMessage ?? ws.displayStatus ?? ws.status ?? null,
+          });
+        }
+      }
+
+      const activeStreams = (activeRes?.streams ?? []).map(stream => ({
+        workspaceId: stream.workspaceId,
+        agentId: stream.agentId,
+        startedAt: typeof stream.startTime === 'number' ? new Date(stream.startTime).toISOString() : null,
+      }));
+
+      return { attention, activeStreams };
+    },
+  },
+
+  search: {
+    args: ['query'],
+    flags: ['workspace', 'type', 'limit'],
+    async run(client, { workspace, type = 'all', limit }, [query]) {
+      if (!['all', 'notes', 'messages'].includes(type)) {
+        usage('--type must be all, notes, or messages.');
+      }
+      if (!query.trim()) usage('Search query must contain text.');
+      const preferWorkspaceId = workspace ? undefined : await tryInferWorkspaceId(client);
+      const common = {
+        query,
+        limit,
+        ...(workspace ? { workspaceId: workspace } : preferWorkspaceId ? { preferWorkspaceId } : {}),
+      };
+
+      const [notesRes, messagesRes] = await Promise.all([
+        type === 'messages' ? null : client.rpc('search.notes', common),
+        type === 'notes' ? null : client.rpc('search.messages', common),
+      ]);
+
+      const results = [];
+      for (const hit of notesRes?.matches ?? []) {
+        results.push({
+          type: 'note',
+          workspaceId: hit.workspaceId,
+          noteId: hit.noteId,
+          title: hit.title,
+          preview: hit.preview,
+          score: hit.score ?? null,
+          updatedAt: hit.updatedAt ?? null,
+        });
+      }
+      for (const hit of messagesRes?.matches ?? []) {
+        results.push({
+          type: 'message',
+          workspaceId: hit.workspaceId,
+          agentId: hit.agentId,
+          agentName: hit.agentName ?? null,
+          messageId: hit.messageId,
+          role: hit.role,
+          preview: hit.preview,
+          score: hit.score ?? null,
+          timestamp: hit.timestamp ?? null,
+        });
+      }
+      results.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity));
+      return { query, type, results: results.slice(0, limit) };
+    },
+  },
+
+  spec: {
+    flags: ['workspace', 'offset'],
+    async run(client, { workspace, offset }) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const contentOffset = offset === undefined ? undefined : parsePositiveInt(offset, '--offset');
+      const { note } = await client.rpc('note.get', {
+        workspaceId,
+        noteId: 'spec',
+        maxContentBytes: 65536,
+        contentOffset,
+      });
+      return {
+        workspaceId,
+        id: note.id,
+        title: note.title,
+        content: note.content,
+        nextContentOffset: note.nextContentOffset ?? null,
+      };
+    },
+  },
+
+  'host list': {
+    async run(client) {
+      return {
+        hosts: [{
+          id: 'local',
+          transport: process.platform === 'win32' ? 'intentd cli' : 'local socket',
+          socketPath: client.socketPath,
+        }],
+      };
+    },
+  },
+
+  'workspace list': {
+    flags: ['query', 'state', 'repo', 'active', 'limit', 'cursor', 'group-by', 'sort'],
+    async run(client, { query, state, repo, active, limit, cursor, 'group-by': group, sort }) {
+      if (group !== undefined && !Object.hasOwn(workspaceGroupFields, group)) {
+        usage('--group-by must be repo or state.');
+      }
+      if (sort !== undefined && !Object.hasOwn(WORKSPACE_SORT_FIELDS, sort)) {
+        usage('--sort must be title, repo, state, newest, or oldest.');
+      }
+      const needle = query?.toLowerCase();
+      const stateNeedle = state?.toLowerCase().replaceAll(' ', '_');
+      const repoNeedle = repo?.toLowerCase();
+      const hasFilter = Boolean(needle || stateNeedle || repoNeedle || active);
+
+      const filter = hasFilter
+        ? row => {
+            if (active && row.archived) return false;
+            if (stateNeedle) {
+              const rowStates = [row.displayStatus, row.status, row.archived ? 'archived' : 'active']
+                .filter(Boolean)
+                .map(s => String(s).toLowerCase().replaceAll(' ', '_'));
+              if (!rowStates.includes(stateNeedle)) return false;
+            }
+            if (repoNeedle && !String(row.repositoryName ?? '').toLowerCase().includes(repoNeedle)) {
+              return false;
+            }
+            if (needle) {
+              const labels = [row.id, row.title, row.repositoryName, row.branch];
+              if (!labels.some(label => label?.toLowerCase().includes(needle))) return false;
+            }
+            return true;
+          }
+        : undefined;
+
+      const { workspaces: raw, nextCursor } = await listWorkspacePages(client, {
+        limit,
+        cursor,
+        filter,
+        includeArchived: !active,
+      });
+
+      const projected = raw.map(row => ({ ...workspaceFields(row), createdAt: row.createdAt }));
+      if (group || sort) {
+        projected.sort((a, b) =>
+          compareWorkspaces(a, b, workspaceGroupFields[group]) ||
+          compareWorkspaces(a, b, WORKSPACE_SORT_FIELDS[sort], sort === 'newest'));
+      }
+      return {
+        workspaces: projected.map(({ createdAt, ...ws }) => ws),
+        nextCursor,
+      };
+    },
+  },
+
   'workspace show': {
-    needsId: true,
-    async read(_, workspaceId) {
-      const { workspace } = await rpc('workspace.get', { workspaceId });
+    args: ['id?'],
+    async run(client, _, [id]) {
+      const { workspaceId } = await resolveWorkspace(client, id);
+      const { workspace } = await client.rpc('workspace.get', { workspaceId });
       return workspaceFields(workspace);
     },
   },
+
+  'workspace create': {
+    flags: ['repo-path', 'title', 'base', 'branch', 'prompt'],
+    async run(client, values) {
+      if (!values['repo-path']?.trim()) usage('--repo-path is required.');
+      const params = {
+        repositoryPath: values['repo-path'].trim(),
+        ...(values.title ? { title: values.title } : {}),
+        ...(values.base ? { baseRef: values.base } : {}),
+        ...(values.branch ? { branch: values.branch } : {}),
+        ...(values.prompt?.trim() ? { initialAgent: { prompt: values.prompt } } : {}),
+      };
+      const result = await client.rpc('workspace.create', params, 30000);
+      return {
+        workspace: workspaceFields(result.workspace),
+        ...(result.initialAgent ? { initialAgent: agentFields(result.initialAgent) } : {}),
+      };
+    },
+  },
+
+  'workspace archive': {
+    args: ['id?'],
+    async run(client, _, [id]) {
+      const { workspaceId } = await resolveWorkspace(client, id);
+      const { workspace } = await client.rpc('workspace.archive', { workspaceId });
+      return workspaceFields(workspace);
+    },
+  },
+
   'agent list': {
     flags: ['workspace', 'limit', 'cursor'],
-    async read({ workspace, limit, cursor }) {
-      const { agents, nextToken } = await rpc('agent.list', { workspaceId: workspace, limit, nextToken: cursor });
-      return { agents: agents.map(agentFields), nextCursor: nextToken ?? null };
+    async run(client, { workspace, limit, cursor }) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const { agents, nextToken } = await client.rpc('agent.list', {
+        workspaceId,
+        limit,
+        nextToken: cursor,
+      });
+      return { workspaceId, agents: (agents ?? []).map(agentFields), nextCursor: nextToken ?? null };
     },
   },
-  'agent result': {
-    flags: ['workspace', 'wait', 'timeout'],
-    needsId: true,
-    async read({ workspace, wait, timeout }, agentId) {
-      if (timeout !== undefined && !wait) usage('--timeout requires --wait.');
-      if (wait) {
-        const seconds = Number(timeout ?? 300);
-        if (!Number.isSafeInteger(seconds) || seconds < 1) usage('--timeout must be a positive number of seconds.');
-        return waitForResult({ workspaceId: workspace, agentId }, seconds);
-      }
-      const { agent } = await rpc('agent.get', { workspaceId: workspace, agentId });
-      const preview = typeof agent.lastAgentResponse === 'string' ? agent.lastAgentResponse : null;
-      return { ...agentFields(agent), preview: preview?.slice(0, 8000) ?? null, previewMayBeLive: true };
-    },
-  },
+
   'agent start': {
-    flags: ['workspace', 'prompt-file', 'stdin', 'request-id'],
-    async read(values) {
-      const content = await readPrompt(values);
-      const workspaceId = values.workspace;
+    args: ['message?'],
+    flags: [
+      'workspace', 'prompt-file', 'stdin', 'request-id',
+      'specialist', 'model', 'provider', 'effort', 'name',
+      'wait', 'timeout',
+    ],
+    async run(client, values, [message]) {
+      const timeout = parseWaitTimeout(values);
+      const content = await readTextInput({
+        stdin: values.stdin,
+        filePath: values['prompt-file'],
+        inlineText: message,
+        label: 'Prompt',
+        fileFlag: '--prompt-file',
+      });
+      const { workspaceId } = await resolveWorkspace(client, values.workspace);
       const requestId = values['request-id'] ?? randomUUID();
       if (!requestId.trim()) usage('--request-id must contain text.');
+
+      const createParams = {
+        workspaceId,
+        idempotencyKey: requestId,
+        ...(values.specialist ? { specialistId: values.specialist } : {}),
+        ...(values.model ? { model: values.model } : {}),
+        ...(values.provider ? { provider: values.provider } : {}),
+        ...(values.effort ? { reasoningEffort: values.effort } : {}),
+        ...(values.name ? { name: values.name, nameExplicitlySet: true } : {}),
+      };
+
       let created;
       try {
-        created = await rpc('agent.create', { workspaceId, idempotencyKey: requestId });
+        created = await client.rpc('agent.create', createParams);
       } catch (error) {
         error.details = { ...error.details, workspaceId, requestId };
         if (error.code === 'unavailable') {
@@ -311,185 +514,406 @@ const commands = {
         }
         throw error;
       }
+
+      const agentId = created.agent.id;
+      let receipt;
       try {
-        return { ...await sendPrompt(workspaceId, created.agent.id, content), requestId };
+        receipt = await sendPrompt(client, workspaceId, agentId, content);
       } catch (error) {
-        error.details = { ...error.details, workspaceId, agentId: created.agent?.id, requestId };
+        error.details = { ...error.details, workspaceId, agentId, requestId };
         throw error;
       }
+
+      if (timeout !== null) {
+        const result = await waitForResult(client, { workspaceId, agentId }, timeout, {
+          requireNewTurn: true,
+        });
+        return { ...result, requestId, turnId: receipt.turnId };
+      }
+      return { ...receipt, requestId };
     },
   },
+
   'agent send': {
-    flags: ['workspace', 'prompt-file', 'stdin'],
-    needsId: true,
-    acceptsMessage: true,
-    async read(values, agentId, message) {
-      return sendPrompt(values.workspace, agentId, await readPrompt(values, message));
+    args: ['id', 'message?'],
+    flags: ['workspace', 'prompt-file', 'stdin', 'wait', 'timeout'],
+    async run(client, values, [agentId, message]) {
+      const timeout = parseWaitTimeout(values);
+      const content = await readTextInput({
+        stdin: values.stdin,
+        filePath: values['prompt-file'],
+        inlineText: message,
+        label: 'Prompt',
+        fileFlag: '--prompt-file',
+      });
+      const { workspaceId } = await resolveWorkspace(client, values.workspace);
+      const baseline = timeout !== null ? await captureWaitBaseline(client, workspaceId, agentId) : null;
+      const receipt = await sendPrompt(client, workspaceId, agentId, content);
+
+      if (timeout !== null) {
+        const result = await waitForResult(client, { workspaceId, agentId }, timeout, {
+          ...baseline,
+          requireNewTurn: true,
+        });
+        return { ...result, turnId: receipt.turnId };
+      }
+      return receipt;
     },
   },
+
+  'agent result': {
+    args: ['id'],
+    flags: ['workspace', 'wait', 'timeout', 'after-message-id'],
+    async run(client, values, [agentId]) {
+      const timeout = parseWaitTimeout(values);
+      if (values['after-message-id'] !== undefined && !values.wait) {
+        usage('--after-message-id requires --wait.');
+      }
+      const { workspaceId } = await resolveWorkspace(client, values.workspace);
+      if (timeout !== null) {
+        return waitForResult(client, { workspaceId, agentId }, timeout, {
+          baselineMessageId: values['after-message-id'] ?? null,
+          requireNewTurn: Boolean(values['after-message-id']),
+        });
+      }
+      const { agent } = await client.rpc('agent.get', { workspaceId, agentId });
+      const preview = typeof agent.lastAgentResponse === 'string' ? agent.lastAgentResponse : null;
+      const att = extractAgentAttention(agent);
+      return {
+        ...agentFields(agent),
+        preview: preview?.slice(0, 8000) ?? null,
+        previewMayBeLive: true,
+        ...(att.completionReport ? { completionReport: att.completionReport } : {}),
+        ...(att.needsAttention ? {
+          attentionDetails: {
+            kind: att.kind,
+            reason: att.reason,
+            pendingQuestionMessageId: att.pendingQuestionMessageId,
+            pendingProposalsCount: att.pendingProposalsCount,
+          },
+        } : {}),
+      };
+    },
+  },
+
+  'agent logs': {
+    args: ['id'],
+    flags: ['workspace', 'limit', 'tools'],
+    async run(client, { workspace, limit, tools }, [agentId]) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const history = await client.rpc('agent.getConversation', { workspaceId, agentId, limit });
+      return {
+        workspaceId,
+        agentId,
+        turnInFlight: Boolean(history.turnInFlight),
+        totalMessages: history.totalMessages ?? null,
+        messages: formatConversationEntries(history.messages, { includeTools: Boolean(tools) }),
+      };
+    },
+  },
+
+  'agent stop': {
+    args: ['id'],
+    flags: ['workspace'],
+    async run(client, { workspace }, [agentId]) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const result = await client.rpc('agent.stop', { workspaceId, agentId });
+      return { workspaceId, agentId, stopped: Boolean(result?.success ?? true) };
+    },
+  },
+
   'note list': {
     flags: ['workspace', 'limit', 'cursor'],
-    async read({ workspace, limit, cursor }) {
-      const { notes, nextToken } = await rpc('note.list', {
-        workspaceId: workspace, projection: 'slim', limit, nextToken: cursor,
+    async run(client, { workspace, limit, cursor }) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const { notes, nextToken } = await client.rpc('note.list', {
+        workspaceId,
+        projection: 'slim',
+        limit,
+        nextToken: cursor,
       });
-      return { notes: notes.map(({ id, title }) => ({ id, title })), nextCursor: nextToken ?? null };
+      return {
+        workspaceId,
+        notes: (notes ?? []).map(({ id, title }) => ({ id, title })),
+        nextCursor: nextToken ?? null,
+      };
     },
   },
+
   'note show': {
+    args: ['id'],
     flags: ['workspace', 'offset'],
-    needsId: true,
-    async read({ workspace, offset }, noteId) {
-      const contentOffset = offset === undefined ? undefined : Number(offset);
-      if (offset !== undefined && (!/^\d+$/.test(offset) || !Number.isSafeInteger(contentOffset) || contentOffset < 1)) {
-        usage('--offset must be a positive byte offset.');
-      }
-      const { note } = await rpc('note.get', {
-        workspaceId: workspace, noteId, maxContentBytes: 65536, contentOffset,
+    async run(client, { workspace, offset }, [noteId]) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const contentOffset = offset === undefined ? undefined : parsePositiveInt(offset, '--offset');
+      const { note } = await client.rpc('note.get', {
+        workspaceId,
+        noteId,
+        maxContentBytes: 65536,
+        contentOffset,
       });
-      return { id: note.id, title: note.title, content: note.content, nextContentOffset: note.nextContentOffset ?? null };
+      return {
+        workspaceId,
+        id: note.id,
+        title: note.title,
+        content: note.content,
+        nextContentOffset: note.nextContentOffset ?? null,
+      };
+    },
+  },
+
+  'note add': {
+    args: ['id', 'message?'],
+    flags: ['workspace', 'file', 'stdin', 'heading', 'position'],
+    async run(client, values, [noteId, text]) {
+      if (values.position !== undefined && !['end', 'start'].includes(values.position)) {
+        usage('--position must be end or start.');
+      }
+      const content = await readTextInput({
+        stdin: values.stdin,
+        filePath: values.file,
+        inlineText: text,
+        label: 'Note content',
+        fileFlag: '--file',
+      });
+      const { workspaceId } = await resolveWorkspace(client, values.workspace);
+      const result = await client.rpc('note.add', {
+        workspaceId,
+        noteId,
+        content,
+        ...(values.heading ? { heading: values.heading } : {}),
+        ...(values.position ? { position: values.position } : {}),
+      });
+      return {
+        workspaceId,
+        noteId: result.noteId ?? noteId,
+        ok: Boolean(result.ok ?? true),
+        ...(result.convertedCount ? { convertedTasks: result.convertedCount } : {}),
+      };
+    },
+  },
+
+  'task list': {
+    flags: ['workspace', 'status', 'limit', 'cursor'],
+    async run(client, { workspace, status, limit, cursor }) {
+      if (status !== undefined && !TASK_STATUSES.has(status)) {
+        usage(`--status must be one of: ${[...TASK_STATUSES].join(', ')}.`);
+      }
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const result = await client.rpc('task.list', {
+        workspaceId,
+        ...(status ? { status } : {}),
+        limit,
+        nextToken: cursor,
+      });
+      return {
+        workspaceId,
+        tasks: (result.tasks ?? []).map(t => ({
+          id: t.id ?? t.noteId,
+          title: t.title,
+          status: t.status ?? t.metadata?.task?.status ?? 'not_started',
+          specLinked: Boolean(t.specLinked),
+        })),
+        stats: result.stats ?? null,
+        nextCursor: result.nextToken ?? null,
+      };
+    },
+  },
+
+  'task update': {
+    args: ['id'],
+    flags: ['workspace', 'status'],
+    async run(client, { workspace, status }, [taskId]) {
+      if (!status || !TASK_STATUSES.has(status)) {
+        usage(`--status is required and must be one of: ${[...TASK_STATUSES].join(', ')}.`);
+      }
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const result = await client.rpc('task.updateNoteStatus', {
+        workspaceId,
+        noteId: taskId,
+        status,
+      });
+      return {
+        workspaceId,
+        taskId: result.noteId ?? taskId,
+        status: result.status ?? status,
+        ok: Boolean(result.ok ?? true),
+        ...(result.advisory ? { advisory: result.advisory } : {}),
+      };
+    },
+  },
+
+  'script list': {
+    flags: ['workspace', 'limit', 'cursor'],
+    async run(client, { workspace, limit, cursor }) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const result = await client.rpc('script.list', {
+        workspaceId,
+        limit,
+        cursor,
+      });
+      return {
+        workspaceId,
+        scripts: (result.scripts ?? []).map(s => ({
+          id: s.id,
+          name: s.name,
+          mode: s.mode ?? null,
+          status: s.runtime?.status ?? s.status ?? 'idle',
+          detectedUrl: s.runtime?.detectedUrl ?? null,
+        })),
+        nextCursor: result.nextCursor ?? null,
+      };
+    },
+  },
+
+  'script logs': {
+    args: ['id'],
+    flags: ['workspace', 'lines'],
+    async run(client, { workspace, lines }, [scriptId]) {
+      const { workspaceId } = await resolveWorkspace(client, workspace);
+      const maxLines = lines === undefined ? 100 : parsePositiveInt(lines, '--lines', { max: 10000 });
+      const output = await client.rpc('script.output', { workspaceId, scriptId, maxLines });
+      return {
+        workspaceId,
+        scriptId,
+        output: typeof output === 'string' ? output : output?.output ?? '',
+      };
     },
   },
 };
 
-function clean(value) {
-  return String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ');
+function resolveCommand(positionals) {
+  if (!positionals.length) return null;
+  if (commands[positionals[0]]) {
+    return { name: positionals[0], command: commands[positionals[0]], rest: positionals.slice(1) };
+  }
+  const pair = positionals.slice(0, 2).join(' ');
+  if (commands[pair]) {
+    return { name: pair, command: commands[pair], rest: positionals.slice(2) };
+  }
+  return null;
 }
 
-function printWorkspaces(workspaces) {
-  const width = process.stdout.columns || 80;
-  const rows = workspaces.map(({ title, id, state }) => [
-    clean(id), clean(state).replaceAll('_', ' '), clean(title) || 'Untitled workspace',
-  ]);
-  const idWidth = Math.max(2, ...rows.map(([id]) => id.length));
-  const stateWidth = Math.max(5, ...rows.map(([, state]) => state.length));
-  const titleWidth = width - idWidth - stateWidth - 4;
-  if (titleWidth < 16) {
-    for (const [id, state, title] of rows) {
-      console.log(`${title}\n  ${id}${state ? ` · ${state}` : ''}\n`);
-    }
-    return;
-  }
-
-  const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-  console.log(`${'ID'.padEnd(idWidth)}  ${'STATE'.padEnd(stateWidth)}  WORKSPACE`);
-  for (const [id, state, title] of rows) {
-    let text = '';
-    let columns = 0;
-    for (const { segment } of graphemes.segment(title)) {
-      const cells = /^[ -~]$/.test(segment) ? 1 : 2;
-      if (columns + cells >= titleWidth) {
-        text += '…';
-        break;
-      }
-      text += segment;
-      columns += cells;
-    }
-    console.log(`${id.padEnd(idWidth)}  ${state.padEnd(stateWidth)}  ${text}`);
+function validatePositionals(command, rest, positionals) {
+  const spec = command.args ?? [];
+  const requiredCount = spec.filter(arg => !arg.endsWith('?')).length;
+  if (rest.length < requiredCount || rest.length > spec.length) {
+    usage(formatHelp(positionals));
   }
 }
 
-function print(data, groupBy, commandName) {
-  if (commandName === 'agent result' && Object.hasOwn(data, 'response')) {
-    console.log(data.response.split('\n').map(clean).join('\n'));
-    return;
-  }
-  if (commandName === 'note show') {
-    console.log(`${clean(data.title)}\n\n${data.content.split('\n').map(line => line.split('\t').map(clean).join('\t')).join('\n')}`);
-    if (data.nextContentOffset !== null) console.error(`\nMore content available. Continue with --offset ${data.nextContentOffset}.`);
-    return;
-  }
-  const list = Object.values(data).find(Array.isArray);
-  if (list) {
-    if (!list.length) console.log('No matches on this page.');
-    else if (data.workspaces && groupBy) {
-      const field = workspaceGroupFields[groupBy];
-      const groups = new Map();
-      for (const workspace of data.workspaces) {
-        const key = workspace[field] || '';
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(workspace);
-      }
-      let separator = '';
-      for (const [key, workspaces] of groups) {
-        const heading = groupBy === 'state' ? clean(key).replaceAll('_', ' ') : clean(key);
-        console.log(`${separator}${heading || (groupBy === 'repo' ? 'No repository' : 'Unknown state')}`);
-        printWorkspaces(workspaces);
-        separator = '\n';
-      }
-    } else if (data.workspaces) printWorkspaces(data.workspaces);
-    else {
-      const columns = Object.keys(list[0]);
-      const rows = [columns.map(key => key.toUpperCase()), ...list.map(row => columns.map(key => clean(row[key])))];
-      const widths = columns.map((_, index) => Math.max(...rows.map(row => row[index].length)));
-      for (const row of rows) console.log(row.map((value, index) => value.padEnd(widths[index])).join('  ').trimEnd());
-    }
-    if (data.nextCursor) {
-      if (data.workspaces) console.log('\nMore workspaces available. Use --json to get the next cursor.');
-      else console.log(`Next cursor: ${clean(data.nextCursor)}`);
-    }
-    return;
-  }
-  for (const [label, value] of Object.entries(data)) {
-    if (value != null) console.log(`${label}: ${String(value).split('\n').map(clean).join('\n')}`);
-  }
-}
+const COMMAND_FLAGS = [
+  'workspace', 'query', 'state', 'repo', 'active', 'limit', 'cursor',
+  'prompt-file', 'file', 'stdin', 'request-id', 'group-by', 'sort',
+  'offset', 'wait', 'timeout', 'after-message-id',
+  'specialist', 'model', 'provider', 'effort', 'name',
+  'tools', 'type', 'heading', 'position', 'status', 'lines',
+  'repo-path', 'title', 'base', 'branch', 'prompt',
+];
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
 let host = null;
+const client = new DaemonClient({ socketPath: resolveSocketPath() });
+
 try {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
     options: {
-      json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean' },
-      host: { type: 'string' }, query: { type: 'string' }, workspace: { type: 'string' },
-      limit: { type: 'string' }, cursor: { type: 'string' },
-      'prompt-file': { type: 'string' }, stdin: { type: 'boolean' }, 'request-id': { type: 'string' },
-      'group-by': { type: 'string' }, sort: { type: 'string' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean' },
+      host: { type: 'string' },
+      workspace: { type: 'string' },
+      query: { type: 'string' },
+      state: { type: 'string' },
+      repo: { type: 'string' },
+      active: { type: 'boolean' },
+      limit: { type: 'string' },
+      cursor: { type: 'string' },
+      'prompt-file': { type: 'string' },
+      file: { type: 'string' },
+      stdin: { type: 'boolean' },
+      'request-id': { type: 'string' },
+      'group-by': { type: 'string' },
+      sort: { type: 'string' },
       offset: { type: 'string' },
-      wait: { type: 'boolean' }, timeout: { type: 'string' },
+      wait: { type: 'boolean' },
+      timeout: { type: 'string' },
+      'after-message-id': { type: 'string' },
+      specialist: { type: 'string' },
+      model: { type: 'string' },
+      provider: { type: 'string' },
+      effort: { type: 'string' },
+      name: { type: 'string' },
+      tools: { type: 'boolean' },
+      type: { type: 'string' },
+      heading: { type: 'string' },
+      position: { type: 'string' },
+      status: { type: 'string' },
+      lines: { type: 'string' },
+      'repo-path': { type: 'string' },
+      title: { type: 'string' },
+      base: { type: 'string' },
+      branch: { type: 'string' },
+      prompt: { type: 'string' },
     },
   });
+
   host = values.host ?? process.env.INTENT_HOST ?? 'local';
+
   if (values.help || values.version || !args.length) {
-    const { readFile } = await import('node:fs/promises');
     const { version } = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
     const data = values.version ? { version } : { help: formatHelp(positionals) };
     console.log(json ? JSON.stringify({ schemaVersion: 1, host, data }) : Object.values(data)[0]);
   } else {
     if (host !== 'local') usage('This prototype supports only --host local.');
-    const [group, action, id, message, ...extra] = positionals;
-    const command = commands[`${group} ${action}`];
-    if (!command || Boolean(id) !== Boolean(command.needsId) ||
-        (message !== undefined && !command.acceptsMessage) || extra.length) usage(formatHelp(positionals));
-    for (const flag of ['workspace', 'query', 'limit', 'cursor', 'prompt-file', 'stdin', 'request-id', 'group-by', 'sort', 'offset', 'wait', 'timeout']) {
-      if (values[flag] !== undefined && !command.flags?.includes(flag)) usage(`Unexpected --${flag}.`);
+    const resolved = resolveCommand(positionals);
+    if (!resolved) usage(formatHelp(positionals));
+    const { name, command, rest } = resolved;
+    validatePositionals(command, rest, positionals);
+
+    for (const flag of COMMAND_FLAGS) {
+      if (values[flag] !== undefined && !command.flags?.includes(flag)) {
+        usage(`Unexpected --${flag}.`);
+      }
     }
-    if (command.flags?.includes('workspace') && !values.workspace) usage('--workspace is required.');
-    const isWorkspaceList = group === 'workspace' && action === 'list';
-    const maxLimit = isWorkspaceList ? workspaceListLimit : pageLimit;
-    const limit = Number(values.limit ?? (isWorkspaceList ? workspaceListLimit : 20));
-    if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
-      usage(`--limit must be an integer from 1 to ${maxLimit}.`);
-    }
-    const data = await command.read({ ...values, limit }, id, message);
+
+    const isWorkspaceList = name === 'workspace list';
+    const maxLimit = isWorkspaceList ? WORKSPACE_LIST_LIMIT : PAGE_LIMIT;
+    const defaultLimit = isWorkspaceList ? WORKSPACE_LIST_LIMIT : 20;
+    const limit = values.limit === undefined
+      ? defaultLimit
+      : parsePositiveInt(values.limit, '--limit', { max: maxLimit });
+
+    const data = await command.run(client, { ...values, limit }, rest);
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
-    else print(data, values['group-by'], `${group} ${action}`);
+    else print(data, { groupBy: values['group-by'], commandName: name });
   }
 } catch (error) {
-  const failure = error instanceof CliError ? error
-    : error.code?.startsWith('ERR_PARSE_ARGS') ? new CliError('usage', error.message, 2)
+  const failure = error instanceof CliError
+    ? error
+    : error.code?.startsWith('ERR_PARSE_ARGS')
+      ? new CliError('usage', error.message, 2)
       : new CliError('operation_failed', 'Unexpected CLI failure.', 1);
   process.exitCode = failure.exitCode;
-  if (json) console.log(JSON.stringify({ schemaVersion: 1, host, error: {
-    code: failure.code, message: failure.message, details: failure.details,
-  } }));
-  else {
+  if (json) {
+    console.log(JSON.stringify({
+      schemaVersion: 1,
+      host,
+      error: {
+        code: failure.code,
+        message: failure.message,
+        ...(failure.details ? { details: failure.details } : {}),
+      },
+    }));
+  } else {
     console.error(failure.message.split('\n').map(clean).join('\n'));
     for (const [key, value] of Object.entries(failure.details ?? {})) {
       if (value != null) console.error(`${key}: ${clean(value)}`);
     }
   }
+} finally {
+  client.close();
 }

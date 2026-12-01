@@ -1,0 +1,604 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const runExec = promisify(execFile);
+const CLI_PATH = fileURLToPath(new URL('./intent.mjs', import.meta.url));
+
+async function runCli(args, { env = {}, cwd, stdin } = {}) {
+  return new Promise(resolve => {
+    const child = execFile(process.execPath, [CLI_PATH, ...args], {
+      cwd,
+      env: { ...process.env, ...env },
+      maxBuffer: 8 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      resolve({
+        exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
+        stdout,
+        stderr,
+      });
+    });
+    if (stdin !== undefined) {
+      child.stdin.write(stdin);
+      child.stdin.end();
+    }
+  });
+}
+
+function startMockDaemon(socketPath, handler) {
+  const calls = [];
+  const server = createServer(socket => {
+    socket.setEncoding('utf8');
+    let buffer = '';
+    socket.on('data', chunk => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        calls.push({ method: req.method, params: req.params });
+        Promise.resolve(handler(req, socket)).then(reply => {
+          if (reply === null) {
+            socket.destroy();
+            return;
+          }
+          if (reply?.notifyBefore) {
+            for (const note of reply.notifyBefore) {
+              socket.write(`${JSON.stringify(note)}\n`);
+            }
+          }
+          const frame = reply?.error
+            ? { jsonrpc: '2.0', id: req.id, error: reply.error }
+            : { jsonrpc: '2.0', id: req.id, result: reply?.result ?? reply };
+          socket.write(`${JSON.stringify(frame)}\n`);
+        });
+      }
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, () => resolve({
+      calls,
+      close: () => new Promise(done => server.close(() => done())),
+    }));
+  });
+}
+
+const tempRoot = mkdtempSync(join(tmpdir(), 'intent-cli-e2e-'));
+const socketPath = join(tempRoot, 'intentd.sock');
+const worktreeA = join(tempRoot, 'worktrees', 'ws-alpha');
+const worktreeANested = join(worktreeA, 'packages', 'sub');
+const worktreeB = join(tempRoot, 'worktrees', 'ws-alpha-2');
+mkdirSync(worktreeANested, { recursive: true });
+mkdirSync(worktreeB, { recursive: true });
+
+let pollCount = 0;
+let sendFailNext = false;
+let waitScenario = 'normal';
+
+const state = {
+  workspaces: [
+    {
+      id: 'ws-alpha',
+      title: 'Alpha\u001b[31m Service',
+      repositoryName: 'billing',
+      branch: 'feat/alpha',
+      status: 'Active',
+      displayStatus: 'in_progress',
+      activity: 'agent_running',
+      attention: 'review_required',
+      archived: false,
+      statusMessage: 'Waiting on review',
+      worktreePath: worktreeA,
+      repositoryPath: worktreeA,
+      createdAt: '2026-11-30T10:00:00Z',
+      taskStats: { total: 2, completed: 1, inProgress: 1 },
+      tokenUsage: { totals: { inputTokens: 1200, outputTokens: 450, cacheReadTokens: 8000 } },
+      activePullRequest: { number: 42, status: 'Open', url: 'https://github.com/intent-hq/intent/pull/42' },
+    },
+    {
+      id: 'ws-alpha-2',
+      title: 'Beta Archive',
+      repositoryName: 'docs',
+      branch: 'main',
+      status: 'Archived',
+      displayStatus: 'archived',
+      activity: 'idle',
+      attention: 'none',
+      archived: true,
+      statusMessage: null,
+      worktreePath: worktreeB,
+      repositoryPath: worktreeB,
+      createdAt: '2026-11-29T10:00:00Z',
+    },
+  ],
+  agents: {
+    'ag-1': {
+      id: 'ag-1',
+      workspaceId: 'ws-alpha',
+      name: 'Developer',
+      status: 'idle',
+      turnInFlight: false,
+      provider: 'codex',
+      model: 'gpt-6.2-sol',
+      specialistId: 'developer',
+      lastMessageId: 'msg-old',
+      lastAgentResponse: 'Old reply',
+      metadata: { pendingQuestionsMessageId: '' },
+    },
+    'ag-blocked': {
+      id: 'ag-blocked',
+      workspaceId: 'ws-alpha',
+      name: 'Reviewer',
+      status: 'idle',
+      turnInFlight: false,
+      provider: 'claude',
+      model: 'claude-sonnet',
+      specialistId: 'reviewer',
+      lastMessageId: 'msg-q',
+      metadata: {
+        attentionRequestReason: 'Need schema approval',
+        pendingQuestionsMessageId: 'msg-q1',
+        pendingProposals: [{ id: 'prop-1' }],
+        completionReport: 'Blocked awaiting schema confirmation.',
+      },
+    },
+  },
+  notes: {
+    spec: { id: 'spec', title: 'Spec', content: '# Alpha Spec\nInitial text' },
+  },
+  tasks: [
+    { id: 'task-1', title: 'Ship transport', status: 'in_progress', specLinked: true },
+    { id: 'task-2', title: 'Write E2E tests', status: 'complete', specLinked: true },
+  ],
+  scripts: [
+    { id: 'scr-1', name: 'dev-server', mode: 'service', runtime: { status: 'running', detectedUrl: 'http://127.0.0.1:5173' } },
+  ],
+};
+
+const daemon = await startMockDaemon(socketPath, req => {
+  const { method, params } = req;
+
+  if (method === 'workspace.list') {
+    const start = params.nextToken ? Number(params.nextToken) : 0;
+    const pool = params.includeArchived === false
+      ? state.workspaces.filter(w => !w.archived)
+      : state.workspaces;
+    const limit = params.limit ?? 100;
+    const slice = pool.slice(start, start + limit);
+    const nextToken = start + limit < pool.length ? String(start + limit) : null;
+    return {
+      notifyBefore: [
+        { jsonrpc: '2.0', method: 'workspace:heartbeat', params: { ok: true } },
+        { jsonrpc: '2.0', id: 999999, result: { wrongId: true } },
+      ],
+      result: { workspaces: slice, nextToken },
+    };
+  }
+
+  if (method === 'workspace.get') {
+    const ws = state.workspaces.find(w => w.id === params.workspaceId);
+    if (!ws) return { error: { code: -32602, message: 'workspace not found', data: { code: 'not-found' } } };
+    return { workspace: ws };
+  }
+
+  if (method === 'workspace.create') {
+    const ws = {
+      id: 'ws-created',
+      title: params.title ?? 'New workspace',
+      repositoryName: 'billing',
+      branch: params.branch ?? 'main',
+      status: 'Active',
+      displayStatus: 'idle',
+      attention: 'none',
+      archived: false,
+      worktreePath: params.repositoryPath,
+    };
+    return {
+      workspace: ws,
+      ...(params.initialAgent ? { initialAgent: { id: 'ag-init', name: 'Initial', status: 'active', turnInFlight: true } } : {}),
+    };
+  }
+
+  if (method === 'workspace.archive') {
+    const ws = state.workspaces.find(w => w.id === params.workspaceId);
+    return { workspace: { ...ws, archived: true, status: 'Archived', displayStatus: 'archived' } };
+  }
+
+  if (method === 'agent.list') {
+    return {
+      agents: Object.values(state.agents).filter(a => a.workspaceId === params.workspaceId),
+      nextToken: null,
+    };
+  }
+
+  if (method === 'agent.listActive') {
+    return {
+      streams: [{ agentId: 'ag-1', workspaceId: 'ws-alpha', startTime: Date.parse('2026-12-01T05:00:00Z') }],
+    };
+  }
+
+  if (method === 'agent.create') {
+    const id = 'ag-new';
+    state.agents[id] = {
+      id,
+      workspaceId: params.workspaceId,
+      name: params.name ?? 'Agent',
+      status: 'pending',
+      turnInFlight: false,
+      provider: params.provider ?? 'codex',
+      model: params.model ?? 'gpt-6.2-sol',
+      specialistId: params.specialistId ?? null,
+      lastMessageId: null,
+      metadata: {},
+    };
+    return { agent: state.agents[id] };
+  }
+
+  if (method === 'agent.sendMessage') {
+    if (sendFailNext) {
+      sendFailNext = false;
+      return null;
+    }
+    pollCount = 0;
+    return { success: true, queued: false, messageId: params.messageId, turnId: 'turn-42' };
+  }
+
+  if (method === 'agent.getQueue') {
+    return { queueLength: 0 };
+  }
+
+  if (method === 'agent.get') {
+    if (waitScenario === 'deleted') {
+      return { agent: { ...state.agents['ag-1'], status: 'deleted', turnInFlight: false } };
+    }
+    if (params.agentId === 'ag-blocked') {
+      return { agent: state.agents['ag-blocked'] };
+    }
+    if (waitScenario === 'race-then-reply') {
+      pollCount++;
+      if (pollCount === 1) {
+        return { agent: { ...state.agents['ag-1'], status: 'idle', turnInFlight: false, lastMessageId: 'msg-old' } };
+      }
+      if (pollCount === 2) {
+        return { agent: { ...state.agents['ag-1'], status: 'active', turnInFlight: true, lastMessageId: 'msg-old' } };
+      }
+      return { agent: { ...state.agents['ag-1'], status: 'idle', turnInFlight: false, lastMessageId: 'msg-new' } };
+    }
+    if (waitScenario === 'completion-report-only') {
+      return {
+        agent: {
+          ...state.agents['ag-1'],
+          status: 'idle',
+          turnInFlight: false,
+          lastMessageId: 'msg-tool-only',
+          metadata: { completionReport: 'Refactored 3 modules cleanly.' },
+        },
+      };
+    }
+    return { agent: state.agents[params.agentId] ?? state.agents['ag-1'] };
+  }
+
+  if (method === 'agent.getConversation') {
+    if (params.agentId === 'ag-blocked') {
+      return {
+        turnInFlight: false,
+        totalMessages: 1,
+        messages: [
+          { id: 'msg-q', role: 'assistant', contentBlocks: [{ type: 'text', text: 'Should I migrate table X?' }] },
+        ],
+      };
+    }
+    if (waitScenario === 'race-then-reply') {
+      if (pollCount < 3) {
+        return {
+          turnInFlight: false,
+          totalMessages: 2,
+          messages: [
+            { id: 'msg-u1', role: 'user', contentBlocks: [{ type: 'text', text: 'First prompt' }] },
+            { id: 'msg-old', role: 'assistant', contentBlocks: [{ type: 'text', text: 'STALE_OLD_RESPONSE' }] },
+          ],
+        };
+      }
+      return {
+        turnInFlight: false,
+        totalMessages: 4,
+        messages: [
+          { id: 'msg-old', role: 'assistant', contentBlocks: [{ type: 'text', text: 'STALE_OLD_RESPONSE' }] },
+          { id: 'msg-new', role: 'assistant', contentBlocks: [{ type: 'text', text: 'FRESH_NEW_RESPONSE' }] },
+        ],
+      };
+    }
+    if (waitScenario === 'completion-report-only') {
+      return {
+        turnInFlight: false,
+        totalMessages: 2,
+        messages: [
+          {
+            id: 'msg-tool-only',
+            role: 'assistant',
+            contentBlocks: [{ type: 'tool_use', id: 'tu-1', name: 'edit_file' }],
+          },
+        ],
+      };
+    }
+    return {
+      turnInFlight: false,
+      totalMessages: 2,
+      messages: [
+        { id: 'msg-u1', role: 'user', createdAt: '2026-12-01T04:00:00Z', contentBlocks: [{ type: 'text', text: 'Check tests' }] },
+        {
+          id: 'msg-a1',
+          role: 'assistant',
+          createdAt: '2026-12-01T04:01:00Z',
+          contentBlocks: [
+            { type: 'text', text: 'All tests passed.' },
+            { type: 'tool_use', id: 't1', name: 'run_command' },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (method === 'agent.stop') {
+    return { success: true };
+  }
+
+  if (method === 'note.list') {
+    return { notes: [{ id: 'spec', title: 'Spec' }], nextToken: null };
+  }
+
+  if (method === 'note.get') {
+    const note = state.notes[params.noteId];
+    return { note: { ...note, nextContentOffset: null } };
+  }
+
+  if (method === 'note.add') {
+    state.notes[params.noteId].content += `\n${params.content}`;
+    return { ok: true, noteId: params.noteId, convertedCount: 0 };
+  }
+
+  if (method === 'task.list') {
+    const filtered = params.status ? state.tasks.filter(t => t.status === params.status) : state.tasks;
+    return { tasks: filtered, stats: { total: 2, completed: 1, inProgress: 1 }, nextToken: null };
+  }
+
+  if (method === 'task.updateNoteStatus') {
+    return { ok: true, noteId: params.noteId, status: params.status };
+  }
+
+  if (method === 'script.list') {
+    return { scripts: state.scripts, nextCursor: null };
+  }
+
+  if (method === 'script.output') {
+    return '[2 lines]\nready on http://127.0.0.1:5173\nlistening';
+  }
+
+  if (method === 'search.notes') {
+    return {
+      matches: [{ workspaceId: 'ws-alpha', noteId: 'spec', title: 'Spec', preview: 'Matched note snippet', score: 9.5 }],
+    };
+  }
+
+  if (method === 'search.messages') {
+    return {
+      matches: [{ workspaceId: 'ws-alpha', agentId: 'ag-1', agentName: 'Developer', messageId: 'msg-a1', role: 'assistant', preview: 'Matched msg snippet', score: 8.1 }],
+    };
+  }
+
+  return { error: { code: -32601, message: `unknown method ${method}` } };
+});
+
+const baseEnv = { INTENTD_SOCKET: socketPath, INTENT_WORKSPACE: '' };
+
+try {
+  // 1. Direct UDS + interleaved notifications ignored + cwd inference from nested dir (boundary check vs ws-alpha-2)
+  {
+    const res = await runCli(['status', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.schemaVersion, 1);
+    assert.equal(body.data.workspace.id, 'ws-alpha');
+    assert.equal(body.data.workspaceSource, 'cwd');
+    assert.equal(body.data.tasks.completed, 1);
+    assert.equal(body.data.scripts.length, 1);
+  }
+
+  // 2. Prefix boundary safety: worktreeB ("ws-alpha-2") must NOT match ws-alpha
+  {
+    const res = await runCli(['workspace', 'show', '--json'], { env: baseEnv, cwd: worktreeB });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.id, 'ws-alpha-2');
+  }
+
+  // 3. Large prompt (> 32 KiB) via stdin over UDS + launch options + inline agent start
+  {
+    const largePrompt = 'A'.repeat(40 * 1024);
+    const res = await runCli(
+      ['agent', 'start', '--stdin', '--specialist', 'developer', '--model', 'gpt-6.2-sol', '--effort', 'high', '--name', 'LargeRunner', '--json'],
+      { env: baseEnv, cwd: worktreeANested, stdin: largePrompt },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.agentId, 'ag-new');
+    const createCall = daemon.calls.findLast(c => c.method === 'agent.create');
+    assert.equal(createCall.params.specialistId, 'developer');
+    assert.equal(createCall.params.reasoningEffort, 'high');
+    assert.equal(createCall.params.name, 'LargeRunner');
+    const sendCall = daemon.calls.findLast(c => c.method === 'agent.sendMessage');
+    assert.equal(sendCall.params.content.length, 40 * 1024);
+  }
+
+  // 4. Inline agent start + partial write failure preserves created agentId
+  {
+    sendFailNext = true;
+    const res = await runCli(['agent', 'start', 'Run the suite', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(res.exitCode, 4);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.error.code, 'unavailable');
+    assert.equal(body.error.details.agentId, 'ag-new');
+    assert.equal(body.error.details.submission, 'unknown');
+  }
+
+  // 5. agent send --wait baseline guard prevents returning stale previous response
+  {
+    waitScenario = 'race-then-reply';
+    const res = await runCli(['agent', 'send', 'ag-1', 'Next question', '--wait', '--timeout', '10', '--json'], {
+      env: baseEnv,
+      cwd: worktreeANested,
+    });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.outcome, 'completed');
+    assert.equal(body.data.messageId, 'msg-new');
+    assert.equal(body.data.response, 'FRESH_NEW_RESPONSE');
+    waitScenario = 'normal';
+  }
+
+  // 6. agent result --wait surfaces pending question / blocker / proposal cleanly
+  {
+    const res = await runCli(['agent', 'result', 'ag-blocked', '--wait', '--timeout', '5', '--json'], {
+      env: baseEnv,
+      cwd: worktreeANested,
+    });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.outcome, 'waiting_for_input');
+    assert.equal(body.data.attentionDetails.kind, 'pending_question');
+    assert.equal(body.data.attentionDetails.reason, 'Need schema approval');
+    assert.equal(body.data.attentionDetails.pendingProposalsCount, 1);
+    assert.equal(body.data.completionReport, 'Blocked awaiting schema confirmation.');
+  }
+
+  // 7. Non-text tool-only turn with completionReport
+  {
+    waitScenario = 'completion-report-only';
+    const res = await runCli(['agent', 'result', 'ag-1', '--wait', '--timeout', '5', '--json'], {
+      env: baseEnv,
+      cwd: worktreeANested,
+    });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.outcome, 'completed');
+    assert.equal(body.data.completionReport, 'Refactored 3 modules cleanly.');
+    assert.equal(body.data.toolCalls.length, 1);
+    waitScenario = 'normal';
+  }
+
+  // 8. Deleted agent during --wait fails immediately with turn_failed
+  {
+    waitScenario = 'deleted';
+    const res = await runCli(['agent', 'result', 'ag-1', '--wait', '--timeout', '5', '--json'], {
+      env: baseEnv,
+      cwd: worktreeANested,
+    });
+    assert.equal(res.exitCode, 1);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.error.code, 'turn_failed');
+    waitScenario = 'normal';
+  }
+
+  // 9. agent stop + agent logs (--tools)
+  {
+    const stopRes = await runCli(['agent', 'stop', 'ag-1', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(stopRes.exitCode, 0, stopRes.stderr);
+    assert.equal(JSON.parse(stopRes.stdout).data.stopped, true);
+
+    const logsRes = await runCli(['agent', 'logs', 'ag-1', '--tools', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(logsRes.exitCode, 0, logsRes.stderr);
+    const logs = JSON.parse(logsRes.stdout).data;
+    assert.equal(logs.messages.length, 2);
+    assert.equal(logs.messages[1].toolCalls[0].name, 'run_command');
+  }
+
+  // 10. workspace list --query uses full page size (100) + --active / --state / --repo filters + ANSI sanitization
+  {
+    const beforeLen = daemon.calls.length;
+    const res = await runCli(['workspace', 'list', '--query', 'alpha', '--active', '--repo', 'billing', '--limit', '1', '--json'], {
+      env: baseEnv,
+    });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.data.workspaces.length, 1);
+    assert.equal(body.data.workspaces[0].id, 'ws-alpha');
+    const wsCall = daemon.calls.slice(beforeLen).find(c => c.method === 'workspace.list');
+    assert.equal(wsCall.params.limit, 100);
+
+    const textRes = await runCli(['workspace', 'list', '--active'], { env: baseEnv });
+    assert.equal(textRes.exitCode, 0);
+    assert.ok(!textRes.stdout.includes('\u001b'), 'ANSI escape sequences must be sanitized');
+  }
+
+  // 11. inbox, search, spec, note add, task list/update, script list/logs, workspace create/archive
+  {
+    const inboxRes = await runCli(['inbox', '--json'], { env: baseEnv });
+    assert.equal(inboxRes.exitCode, 0, inboxRes.stderr);
+    const inbox = JSON.parse(inboxRes.stdout).data;
+    assert.equal(inbox.attention.length, 1);
+    assert.equal(inbox.attention[0].agentId, 'ag-blocked');
+    assert.equal(inbox.activeStreams.length, 1);
+
+    const searchRes = await runCli(['search', 'matched', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(searchRes.exitCode, 0, searchRes.stderr);
+    const search = JSON.parse(searchRes.stdout).data;
+    assert.equal(search.results.length, 2);
+    assert.equal(search.results[0].type, 'note');
+
+    const noteAdd = await runCli(['note', 'add', 'spec', '## Added section', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(noteAdd.exitCode, 0, noteAdd.stderr);
+    assert.equal(JSON.parse(noteAdd.stdout).data.ok, true);
+
+    const specRes = await runCli(['spec', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(specRes.exitCode, 0, specRes.stderr);
+    assert.ok(JSON.parse(specRes.stdout).data.content.includes('## Added section'));
+
+    const taskList = await runCli(['task', 'list', '--status', 'in_progress', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(taskList.exitCode, 0, taskList.stderr);
+    assert.equal(JSON.parse(taskList.stdout).data.tasks.length, 1);
+
+    const taskUpd = await runCli(['task', 'update', 'task-1', '--status', 'complete', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(taskUpd.exitCode, 0, taskUpd.stderr);
+    assert.equal(JSON.parse(taskUpd.stdout).data.status, 'complete');
+
+    const scrList = await runCli(['script', 'list', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(scrList.exitCode, 0, scrList.stderr);
+    assert.equal(JSON.parse(scrList.stdout).data.scripts[0].status, 'running');
+
+    const scrLogs = await runCli(['script', 'logs', 'scr-1', '--lines', '50', '--json'], { env: baseEnv, cwd: worktreeANested });
+    assert.equal(scrLogs.exitCode, 0, scrLogs.stderr);
+    assert.ok(JSON.parse(scrLogs.stdout).data.output.includes('5173'));
+
+    const wsCreate = await runCli(['workspace', 'create', '--repo-path', worktreeA, '--title', 'Created', '--prompt', 'Hello', '--json'], { env: baseEnv });
+    assert.equal(wsCreate.exitCode, 0, wsCreate.stderr);
+    assert.equal(JSON.parse(wsCreate.stdout).data.workspace.id, 'ws-created');
+
+    const wsArch = await runCli(['workspace', 'archive', 'ws-alpha', '--json'], { env: baseEnv });
+    assert.equal(wsArch.exitCode, 0, wsArch.stderr);
+    assert.equal(JSON.parse(wsArch.stdout).data.archived, true);
+  }
+
+  // 12. Missing socket returns exit code 4 (unavailable)
+  {
+    const res = await runCli(['workspace', 'list', '--json'], {
+      env: { INTENTD_SOCKET: join(tempRoot, 'missing.sock') },
+    });
+    assert.equal(res.exitCode, 4);
+    assert.equal(JSON.parse(res.stdout).error.code, 'unavailable');
+  }
+
+  console.log('ALL 12 E2E SCENARIOS PASSED');
+} finally {
+  await daemon.close();
+  rmSync(tempRoot, { recursive: true, force: true });
+}
