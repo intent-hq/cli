@@ -93,6 +93,10 @@ export async function resolveWorkspace(client, explicitWorkspace, { env = proces
     return { workspaceId: envWorkspace, source: 'env' };
   }
 
+  if (client.isRemote) {
+    usage(`Remote host "${client.hostId}" requires --workspace WORKSPACE_ID or INTENT_WORKSPACE.`);
+  }
+
   const resolvedCwd = safeRealpath(cwd);
   const { workspaces } = await listWorkspacePages(client, { limit: WORKSPACE_LIST_LIMIT });
   const candidates = [];

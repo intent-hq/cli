@@ -218,6 +218,34 @@ function printWorkspaceCreated(data) {
 
 export function print(data, { groupBy, commandName } = {}) {
   if (commandName === 'new' || commandName === 'workspace create') return printWorkspaceCreated(data);
+  if (commandName === 'host list') {
+    printTable([
+      { label: 'ID', get: h => h.default ? `* ${h.id}` : `  ${h.id}` },
+      { label: 'TRANSPORT', get: h => h.transport },
+      { label: 'ENDPOINT', get: h => h.endpoint || '-' },
+      { label: 'FINGERPRINT', get: h => h.fingerprint || '-' },
+      { label: 'CREDENTIAL', get: h => h.credentialStorage || '-' },
+    ], data.hosts);
+    return;
+  }
+  if (commandName === 'host pair') {
+    console.log(`Paired remote host ${clean(data.id)} (${clean(data.endpoint)})`);
+    console.log(`  fingerprint: ${clean(data.fingerprint)}`);
+    console.log(`  credential:  ${clean(data.credentialStorage)}`);
+    if (data.principal?.role) console.log(`  role:        ${clean(data.principal.role)}`);
+    if (data.default) console.log('  default:     yes');
+    else console.log(`  next:        intent --host ${clean(data.id)} workspace list`);
+    return;
+  }
+  if (commandName === 'host use') {
+    console.log(`Default host set to ${clean(data.defaultHost)}.`);
+    return;
+  }
+  if (commandName === 'host remove') {
+    console.log(`Removed host ${clean(data.removed)}.`);
+    if (data.resetDefaultToLocal) console.log('Default host reset to local.');
+    return;
+  }
   if (commandName === 'status') return printStatus(data);
   if (commandName === 'inbox') return printInbox(data);
   if (commandName === 'search') return printSearch(data);

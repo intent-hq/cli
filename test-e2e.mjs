@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createServer as createHttpsServer } from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,7 +78,139 @@ function startMockDaemon(socketPath, handler) {
   });
 }
 
+function startMockWssDaemon({ key, cert, validToken, onRpc }) {
+  const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+  let upgradeAttempts = 0;
+  let lastOrigin = null;
+  let pongReceived = false;
+  let revokeNext = false;
+
+  function encodeServerFrame(opcode, payloadBuf, fin = true) {
+    const len = payloadBuf.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.from([(fin ? 0x80 : 0) | opcode, len]);
+    } else if (len <= 0xffff) {
+      header = Buffer.allocUnsafe(4);
+      header[0] = (fin ? 0x80 : 0) | opcode;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.allocUnsafe(10);
+      header[0] = (fin ? 0x80 : 0) | opcode;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([header, payloadBuf]);
+  }
+
+  const server = createHttpsServer({ key, cert });
+  server.on('upgrade', (req, socket) => {
+    upgradeAttempts++;
+    lastOrigin = req.headers.origin ?? null;
+    if (req.url !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${validToken}`) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}${WS_MAGIC}`).digest('base64');
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '',
+      '',
+    ].join('\r\n'));
+
+    // Send an immediate PING to verify client PONG heartbeat handling.
+    socket.write(encodeServerFrame(0x9, Buffer.from('hb')));
+
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        const masked = Boolean(buf[1] & 0x80);
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        const total = off + (masked ? 4 : 0) + len;
+        if (buf.length < total) return;
+        let payload = buf.subarray(off + (masked ? 4 : 0), total);
+        if (masked) {
+          const mask = buf.subarray(off, off + 4);
+          const out = Buffer.allocUnsafe(len);
+          for (let i = 0; i < len; i++) out[i] = payload[i] ^ mask[i & 3];
+          payload = out;
+        }
+        buf = buf.subarray(total);
+
+        if (opcode === 0xa) {
+          if (payload.toString('utf8') === 'hb') pongReceived = true;
+          continue;
+        }
+        if (opcode === 0x8) {
+          socket.destroy();
+          return;
+        }
+        if (opcode === 0x1) {
+          if (revokeNext) {
+            revokeNext = false;
+            const closePayload = Buffer.allocUnsafe(2);
+            closePayload.writeUInt16BE(1008, 0);
+            socket.write(encodeServerFrame(0x8, closePayload));
+            socket.destroy();
+            return;
+          }
+          const rpcReq = JSON.parse(payload.toString('utf8'));
+          Promise.resolve(onRpc(rpcReq)).then(reply => {
+            const jsonStr = JSON.stringify(
+              reply?.error
+                ? { jsonrpc: '2.0', id: rpcReq.id, error: reply.error }
+                : { jsonrpc: '2.0', id: rpcReq.id, result: reply?.result ?? reply },
+            );
+            const fullBuf = Buffer.from(jsonStr, 'utf8');
+            // Split response into two WebSocket fragments to verify reassembly.
+            const mid = Math.max(1, Math.floor(fullBuf.length / 2));
+            socket.write(encodeServerFrame(0x1, fullBuf.subarray(0, mid), false));
+            socket.write(encodeServerFrame(0x0, fullBuf.subarray(mid), true));
+          });
+        }
+      }
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        port,
+        getStats: () => ({ upgradeAttempts, lastOrigin, pongReceived }),
+        resetStats: () => { upgradeAttempts = 0; },
+        setRevokeNext: v => { revokeNext = v; },
+        close: () => new Promise(done => server.close(() => done())),
+      });
+    });
+  });
+}
+
 const tempRoot = mkdtempSync(join(tmpdir(), 'intent-cli-e2e-'));
+const configDir = join(tempRoot, 'config');
 const socketPath = join(tempRoot, 'intentd.sock');
 const worktreeA = join(tempRoot, 'worktrees', 'ws-alpha');
 const worktreeANested = join(worktreeA, 'packages', 'sub');
@@ -434,7 +568,12 @@ const daemon = await startMockDaemon(socketPath, req => {
   return { error: { code: -32601, message: `unknown method ${method}` } };
 });
 
-const baseEnv = { INTENTD_SOCKET: socketPath, INTENT_WORKSPACE: '' };
+const baseEnv = {
+  INTENTD_SOCKET: socketPath,
+  INTENT_WORKSPACE: '',
+  INTENT_CONFIG_DIR: configDir,
+  INTENT_HOST: '',
+};
 
 try {
   // 1. Direct UDS + interleaved notifications ignored + cwd inference from nested dir (boundary check vs ws-alpha-2)
@@ -697,7 +836,125 @@ try {
     assert.equal(lastSpecCall.params.provider, 'codex');
   }
 
-  console.log('ALL 14 E2E SCENARIOS PASSED');
+  // 15–19. Remote intentd over pinned WSS: pair, RPC + large frame + PING/PONG + fragmented replies, cert mismatch, auth fail, 1008 revocation, host use/remove
+  {
+    const keyPath = join(tempRoot, 'ws-key.pem');
+    const certPath = join(tempRoot, 'ws-cert.pem');
+    await runExec('openssl', [
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes',
+      '-subj', '/CN=localhost',
+    ]);
+    const keyPem = readFileSync(keyPath);
+    const certPem = readFileSync(certPath);
+    const certDer = Buffer.from(
+      certPem.toString('utf8').replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s+/g, ''),
+      'base64',
+    );
+    const certFp = createHash('sha256').update(certDer).digest('hex').toUpperCase().match(/.{2}/g).join(':');
+    const remoteToken = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const remoteCalls = [];
+
+    const wssDaemon = await startMockWssDaemon({
+      key: keyPem,
+      cert: certPem,
+      validToken: remoteToken,
+      onRpc: req => {
+        remoteCalls.push({ method: req.method, params: req.params });
+        if (req.method === 'principal.me') return { id: 'owner-1', role: 'owner' };
+        if (req.method === 'workspace.list') return { workspaces: [state.workspaces[0]], nextToken: null };
+        if (req.method === 'agent.create') return { agent: { id: 'ag-remote-1', status: 'pending', turnInFlight: false } };
+        if (req.method === 'agent.sendMessage') return { success: true, queued: false, messageId: req.params.messageId, turnId: 'turn-r1' };
+        return { error: { code: -32601, message: `unknown ${req.method}` } };
+      },
+    });
+
+    try {
+      // 15. Pair remote host with intent://pair URI via --stdin + --use
+      const pairUri = `intent://pair?v=1&host=127.0.0.1&port=${wssDaemon.port}&fp=${certFp}&token=${remoteToken}`;
+      const pairRes = await runCli(['host', 'pair', 'studio', '--stdin', '--use', '--json'], {
+        env: baseEnv,
+        stdin: `${pairUri}\n`,
+      });
+      assert.equal(pairRes.exitCode, 0, pairRes.stderr);
+      assert.ok(!pairRes.stdout.includes(remoteToken), 'Token must never appear in stdout');
+      const pairBody = JSON.parse(pairRes.stdout);
+      assert.equal(pairBody.data.id, 'studio');
+      assert.equal(pairBody.data.default, true);
+      assert.equal(pairBody.data.principal.role, 'owner');
+      assert.equal(wssDaemon.getStats().lastOrigin, null, 'Native CLI must not send Origin header');
+
+      const hostsJson = readFileSync(join(configDir, 'hosts.json'), 'utf8');
+      assert.ok(!hostsJson.includes(remoteToken), 'Token must never be stored in hosts.json');
+      const credsMode = statSync(join(configDir, 'credentials.json')).mode & 0o777;
+      assert.equal(credsMode, 0o600, 'credentials.json must be 0600');
+
+      // 16. Commands use remote default host (no --host needed), handle >70 KiB WS frames, PONG heartbeat, and refuse local cwd inference
+      const wsListRes = await runCli(['workspace', 'list', '--json'], { env: baseEnv });
+      assert.equal(wsListRes.exitCode, 0, wsListRes.stderr);
+      const wsListBody = JSON.parse(wsListRes.stdout);
+      assert.equal(wsListBody.host, 'studio');
+      assert.equal(wsListBody.data.workspaces[0].id, 'ws-alpha');
+      assert.equal(wssDaemon.getStats().pongReceived, true, 'Client must answer PING with PONG');
+
+      const bigRemotePrompt = 'R'.repeat(70 * 1024);
+      const bigSendRes = await runCli(['agent', 'start', '--workspace', 'ws-alpha', '--stdin', '--json'], {
+        env: baseEnv,
+        stdin: bigRemotePrompt,
+      });
+      assert.equal(bigSendRes.exitCode, 0, bigSendRes.stderr);
+      const lastSend = remoteCalls.findLast(c => c.method === 'agent.sendMessage');
+      assert.equal(lastSend.params.content.length, 70 * 1024);
+
+      const noWsRes = await runCli(['agent', 'list', '--json'], { env: baseEnv, cwd: worktreeANested });
+      assert.equal(noWsRes.exitCode, 2, 'Remote host must not infer workspace from local cwd');
+
+      // 17. TLS fingerprint mismatch aborts BEFORE sending HTTP Upgrade / bearer token
+      wssDaemon.resetStats();
+      const badFp = 'FF:'.repeat(31) + 'FF';
+      const badPairUri = `intent://pair?v=1&host=127.0.0.1&port=${wssDaemon.port}&fp=${badFp}&token=${remoteToken}`;
+      const mismatchRes = await runCli(['host', 'pair', 'mitm', '--stdin', '--json'], {
+        env: baseEnv,
+        stdin: badPairUri,
+      });
+      assert.equal(mismatchRes.exitCode, 3);
+      assert.equal(JSON.parse(mismatchRes.stdout).error.code, 'cert_mismatch');
+      assert.equal(wssDaemon.getStats().upgradeAttempts, 0, 'Bearer token must NEVER be sent on cert mismatch');
+
+      // 18. 401 auth failure and 1008 credential revocation both exit 3 (auth_failed)
+      const badTokenUri = `intent://pair?v=1&host=127.0.0.1&port=${wssDaemon.port}&fp=${certFp}&token=wrongtoken`;
+      const authFailRes = await runCli(['host', 'pair', 'badauth', '--stdin', '--json'], {
+        env: baseEnv,
+        stdin: badTokenUri,
+      });
+      assert.equal(authFailRes.exitCode, 3);
+      assert.equal(JSON.parse(authFailRes.stdout).error.code, 'auth_failed');
+
+      wssDaemon.setRevokeNext(true);
+      const revokedRes = await runCli(['--host', 'studio', 'workspace', 'list', '--json'], { env: baseEnv });
+      assert.equal(revokedRes.exitCode, 3);
+      assert.equal(JSON.parse(revokedRes.stdout).error.code, 'auth_failed');
+
+      // 19. host list, host use, host remove (resets default back to local)
+      const hostListRes = await runCli(['host', 'list', '--json'], { env: baseEnv });
+      assert.equal(hostListRes.exitCode, 0);
+      assert.equal(JSON.parse(hostListRes.stdout).data.hosts.length, 2);
+
+      const removeRes = await runCli(['host', 'remove', 'studio', '--json'], { env: baseEnv });
+      assert.equal(removeRes.exitCode, 0, removeRes.stderr);
+      const removeBody = JSON.parse(removeRes.stdout).data;
+      assert.equal(removeBody.removed, 'studio');
+      assert.equal(removeBody.resetDefaultToLocal, true);
+      assert.equal(removeBody.defaultHost, 'local');
+
+      const useRes = await runCli(['host', 'use', 'local', '--json'], { env: baseEnv });
+      assert.equal(useRes.exitCode, 0);
+    } finally {
+      await wssDaemon.close();
+    }
+  }
+
+  console.log('ALL 19 E2E SCENARIOS PASSED');
 } finally {
   await daemon.close();
   rmSync(tempRoot, { recursive: true, force: true });

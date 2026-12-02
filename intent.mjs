@@ -21,7 +21,18 @@ import {
   waitForResult,
 } from './agent.mjs';
 import { print, workspaceGroupFields } from './format.mjs';
-import { expandUserPath, inspectDirectory, runNewWorkspaceWizard } from './prompt.mjs';
+import {
+  listConfiguredHosts,
+  normalizeFingerprint,
+  parsePairingUri,
+  removeRemoteHost,
+  resolveHostProfile,
+  resolveSelectedHostId,
+  saveRemoteHost,
+  setDefaultHost,
+  validateHostName,
+} from './hosts.mjs';
+import { expandUserPath, inspectDirectory, runNewWorkspaceWizard, textPrompt } from './prompt.mjs';
 
 const MAX_TEXT_BYTES = 512 * 1024;
 const PAGING = '[--limit N] [--cursor TOKEN]';
@@ -48,7 +59,11 @@ const commandHelp = {
     'Searches across all workspaces by default, softly boosting the current workspace when detected.'],
   spec: ['Read the workspace Spec note.', '[--workspace ID] [--offset BYTES]',
     'Shortcut for intent note show spec.'],
-  'host list': ['Show available hosts.'],
+  'host list': ['Show local and paired remote hosts.'],
+  'host pair': ['Pair a remote Intent daemon over pinned WSS.', 'NAME [--stdin] [--address HOST] [--port PORT] [--fingerprint SHA256] [--use]',
+    'Prompts securely (or reads --stdin) for an intent://pair?... URI from `intentd pair` on the remote host.\nVerifies the TLS SHA-256 certificate fingerprint before sending credentials and stores the token securely.\nFor manual pairing, pass --address, --port, and --fingerprint, then provide the token via prompt or --stdin.'],
+  'host use': ['Set the default host (local or a paired host).', 'NAME'],
+  'host remove': ['Remove a paired remote host and delete its credential.', 'NAME'],
   'workspace list': ['Find workspaces.', `[--query TEXT] [--state STATE] [--repo NAME] [--active] ${PAGING}`,
     `Search by title, ID, repository name, or branch. Fetches full daemon pages up to ${WORKSPACE_LIST_LIMIT} matches.
 
@@ -95,19 +110,21 @@ ${commandList}
 
 Options
   --json           Print machine-readable JSON.
-  --host local     Select the local host (default).
-  --workspace ID   Override workspace (defaults to INTENT_WORKSPACE or current worktree).
+  --host NAME      Select host (local or paired remote; defaults to INTENT_HOST or configured default).
+  --workspace ID   Override workspace (defaults to INTENT_WORKSPACE or current worktree on local host).
   --version        Print the CLI version.
   -h, --help       Show help for a group or command.
 
 Examples
   intent new
+  intent host pair studio --use
+  intent --host studio workspace list
   intent status
   intent inbox
   intent agent start "Summarize failing tests" --wait
   intent search "sqlite migration"
 
-Local commands connect directly to the Intent daemon socket ($INTENTD_SOCKET or default data dir).`;
+Local commands connect directly to intentd.sock; remote hosts use TLS-pinned WSS.`;
 
 function formatHelp(positionals) {
   const single = positionals[0];
@@ -248,19 +265,31 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
   } else {
     const rawPath = values['repo-path'] ?? initialDir;
     if (!rawPath?.trim()) usage('--repo-path is required.');
-    const resolvedPath = expandUserPath(rawPath);
-    const info = await inspectDirectory(resolvedPath);
-    if (!info.exists || !info.isDir) usage(`Directory not found: ${resolvedPath}`);
-    const plainFolder = Boolean(values['plain-folder']) || (!info.isGit && !values['skip-isolation']);
-    config = {
-      repositoryPath: plainFolder ? info.path : (info.gitRoot ?? info.path),
-      plainFolder,
-      skipIsolation: Boolean(values['skip-isolation']),
-      provider: values.provider?.trim() || null,
-      specialist: presetSpecialist ?? null,
-      model: values.model?.trim() || null,
-      prompt: presetPrompt || null,
-    };
+    if (client.isRemote) {
+      config = {
+        repositoryPath: rawPath.trim(),
+        plainFolder: Boolean(values['plain-folder']),
+        skipIsolation: Boolean(values['skip-isolation']),
+        provider: values.provider?.trim() || null,
+        specialist: presetSpecialist ?? null,
+        model: values.model?.trim() || null,
+        prompt: presetPrompt || null,
+      };
+    } else {
+      const resolvedPath = expandUserPath(rawPath);
+      const info = await inspectDirectory(resolvedPath);
+      if (!info.exists || !info.isDir) usage(`Directory not found: ${resolvedPath}`);
+      const plainFolder = Boolean(values['plain-folder']) || (!info.isGit && !values['skip-isolation']);
+      config = {
+        repositoryPath: plainFolder ? info.path : (info.gitRoot ?? info.path),
+        plainFolder,
+        skipIsolation: Boolean(values['skip-isolation']),
+        provider: values.provider?.trim() || null,
+        specialist: presetSpecialist ?? null,
+        model: values.model?.trim() || null,
+        prompt: presetPrompt || null,
+      };
+    }
   }
 
   const initialAgent = {};
@@ -476,14 +505,117 @@ const commands = {
   },
 
   'host list': {
-    async run(client) {
-      return {
-        hosts: [{
-          id: 'local',
-          transport: process.platform === 'win32' ? 'intentd cli' : 'local socket',
-          socketPath: client.socketPath,
-        }],
-      };
+    localConfigOnly: true,
+    async run() {
+      return listConfiguredHosts(resolveSocketPath());
+    },
+  },
+
+  'host pair': {
+    localConfigOnly: true,
+    args: ['name'],
+    flags: ['stdin', 'address', 'port', 'fingerprint', 'use'],
+    async run(_, values, [name], { json }) {
+      const hostId = validateHostName(name);
+      const manual = Boolean(values.address || values.port || values.fingerprint);
+
+      let hosts;
+      let port;
+      let fingerprint;
+      let token;
+
+      if (manual) {
+        if (!values.address?.trim() || !values.fingerprint?.trim()) {
+          usage('Manual pairing requires --address, --fingerprint, and --port (default 5181).');
+        }
+        hosts = values.address.split(',').map(h => h.trim()).filter(Boolean);
+        port = values.port === undefined ? 5181 : parsePositiveInt(values.port, '--port', { max: 65535 });
+        fingerprint = normalizeFingerprint(values.fingerprint);
+        if (!fingerprint) usage('--fingerprint must be a valid SHA-256 hex fingerprint.');
+
+        if (values.stdin) {
+          token = (await readTextInput({ stdin: true, label: 'Token', fileFlag: '--stdin' })).trim();
+        } else if (!json && process.stdin.isTTY && process.stdout.isTTY) {
+          token = await textPrompt({
+            title: `Bearer token for ${hostId}`,
+            placeholder: 'Paste token from intentd pair',
+            required: true,
+            mask: true,
+          });
+        } else {
+          usage('Provide the bearer token via --stdin (never pass tokens in command arguments).');
+        }
+      } else {
+        let rawUri;
+        if (values.stdin) {
+          rawUri = (await readTextInput({ stdin: true, label: 'Pairing URI', fileFlag: '--stdin' })).trim();
+        } else if (!json && process.stdin.isTTY && process.stdout.isTTY) {
+          rawUri = await textPrompt({
+            title: `Pairing URI for ${hostId}`,
+            placeholder: 'Paste intent://pair?... from intentd pair',
+            required: true,
+            mask: true,
+          });
+        } else {
+          usage('Pipe the intent://pair?... URI via --stdin or run interactively in a terminal.');
+        }
+        const parsed = parsePairingUri(rawUri);
+        hosts = parsed.hosts;
+        port = parsed.port;
+        fingerprint = parsed.fingerprint;
+        token = parsed.token;
+      }
+
+      const probeClient = new DaemonClient({
+        remote: {
+          id: hostId,
+          host: hosts[0],
+          hosts,
+          port,
+          fingerprint,
+          token,
+        },
+      });
+      let principal = null;
+      try {
+        try {
+          principal = await probeClient.rpc('principal.me', {}, 10000);
+        } catch (err) {
+          if (err instanceof CliError && err.exitCode !== 1) throw err;
+          await probeClient.rpc('workspace.list', { limit: 1 }, 10000);
+        }
+        const connectedHost = probeClient.connectedAddress ?? hosts[0];
+        const saved = await saveRemoteHost(hostId, {
+          host: connectedHost,
+          hosts,
+          port,
+          fingerprint,
+          token,
+          setDefault: Boolean(values.use),
+        });
+        return {
+          ...saved,
+          ...(principal?.role ? { principal: { id: principal.id ?? null, role: principal.role } } : {}),
+        };
+      } finally {
+        probeClient.close();
+      }
+    },
+  },
+
+  'host use': {
+    localConfigOnly: true,
+    args: ['name'],
+    async run(_, __, [name]) {
+      return setDefaultHost(name);
+    },
+  },
+
+  'host remove': {
+    localConfigOnly: true,
+    args: ['name'],
+    async run(_, __, [name]) {
+      return removeRemoteHost(name);
     },
   },
 
@@ -916,12 +1048,13 @@ const COMMAND_FLAGS = [
   'tools', 'type', 'heading', 'position', 'status', 'lines',
   'repo-path', 'title', 'base', 'branch', 'prompt',
   'plain-folder', 'skip-isolation',
+  'address', 'port', 'fingerprint', 'use',
 ];
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
 let host = null;
-const client = new DaemonClient({ socketPath: resolveSocketPath() });
+let client = null;
 
 try {
   const { values, positionals } = parseArgs({
@@ -967,17 +1100,20 @@ try {
       prompt: { type: 'string' },
       'plain-folder': { type: 'boolean' },
       'skip-isolation': { type: 'boolean' },
+      address: { type: 'string' },
+      port: { type: 'string' },
+      fingerprint: { type: 'string' },
+      use: { type: 'boolean' },
     },
   });
 
-  host = values.host ?? process.env.INTENT_HOST ?? 'local';
+  host = resolveSelectedHostId(values.host);
 
   if (values.help || values.version || !args.length) {
     const { version } = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
     const data = values.version ? { version } : { help: formatHelp(positionals) };
     console.log(json ? JSON.stringify({ schemaVersion: 1, host, data }) : Object.values(data)[0]);
   } else {
-    if (host !== 'local') usage('This prototype supports only --host local.');
     const resolved = resolveCommand(positionals);
     if (!resolved) usage(formatHelp(positionals));
     const { name, command, rest } = resolved;
@@ -995,6 +1131,13 @@ try {
     const limit = values.limit === undefined
       ? defaultLimit
       : parsePositiveInt(values.limit, '--limit', { max: maxLimit });
+
+    if (!command.localConfigOnly) {
+      const profile = await resolveHostProfile(host);
+      client = profile.type === 'remote'
+        ? new DaemonClient({ remote: profile })
+        : new DaemonClient({ socketPath: resolveSocketPath() });
+    }
 
     const data = await command.run(client, { ...values, limit }, rest, { json });
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
@@ -1024,5 +1167,5 @@ try {
     }
   }
 } finally {
-  client.close();
+  client?.close();
 }

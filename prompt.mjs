@@ -237,6 +237,7 @@ export async function textPrompt({
   defaultValue = '',
   required = false,
   allowBack = false,
+  mask = false,
   validate,
   input = process.stdin,
   output = process.stdout,
@@ -266,8 +267,9 @@ export async function textPrompt({
     if (!value) {
       shown = placeholder ? s.dim(fitLine(placeholder, maxInputWidth)) : '';
     } else {
+      const displaySource = mask ? '•'.repeat(value.length) : value;
       const start = Math.max(0, cursor - maxInputWidth + 1);
-      const slice = value.slice(start, start + maxInputWidth);
+      const slice = displaySource.slice(start, start + maxInputWidth);
       const caretOffset = cursor - start;
       if (output.isTTY) {
         const before = clean(slice.slice(0, caretOffset));
@@ -327,7 +329,11 @@ export async function textPrompt({
       }
       clearBlock();
       cleanup();
-      const summaryVal = trimmed ? fitLine(trimmed, Math.max(24, width() - title.length - 6)) : '(skipped)';
+      const summaryVal = !trimmed
+        ? '(skipped)'
+        : mask
+          ? '(hidden)'
+          : fitLine(trimmed, Math.max(24, width() - title.length - 6));
       output.write(`${s.green('✓')} ${s.bold(clean(title))}  ${s.dim(summaryVal)}\n`);
       resolveText(trimmed);
     }
@@ -506,6 +512,22 @@ function buildDirectoryOptions(info) {
   return options;
 }
 
+async function loadRemoteRepoPaths(client) {
+  const res = await client.rpc('workspace.list', { limit: 100 }).catch(() => ({ workspaces: [] }));
+  const seen = new Map();
+  for (const ws of res?.workspaces ?? []) {
+    if (!ws.repositoryPath) continue;
+    if (!seen.has(ws.repositoryPath)) {
+      seen.set(ws.repositoryPath, {
+        path: ws.repositoryPath,
+        name: ws.repositoryName || null,
+        plainFolder: Boolean(ws.plainFolder),
+      });
+    }
+  }
+  return [...seen.values()];
+}
+
 export async function runNewWorkspaceWizard(client, options = {}) {
   const {
     initialDir,
@@ -519,10 +541,12 @@ export async function runNewWorkspaceWizard(client, options = {}) {
   } = options;
 
   const s = makeStyle(output);
-  output.write(`${s.bold('Create Intent workspace')}\n`);
+  const hostSuffix = client.isRemote ? ` on ${clean(client.hostId)}` : '';
+  output.write(`${s.bold(`Create Intent workspace${hostSuffix}`)}\n`);
 
   const providerMeta = await loadProviderChoices(client);
-  let dirInfo = await inspectDirectory(initialDir ?? cwd, cwd);
+  let dirInfo = client.isRemote ? null : await inspectDirectory(initialDir ?? cwd, cwd);
+  const remoteRepos = client.isRemote ? await loadRemoteRepoPaths(client) : [];
 
   let chosenDir = null;
   let chosenProvider = presetProvider ?? null;
@@ -534,6 +558,66 @@ export async function runNewWorkspaceWizard(client, options = {}) {
 
   while (step < 4) {
     if (step === 0) {
+      if (client.isRemote) {
+        if (initialDir && !chosenDir) {
+          chosenDir = {
+            repositoryPath: initialDir,
+            plainFolder: false,
+            skipIsolation: false,
+          };
+          output.write(`${s.green('✓')} ${s.bold('Remote directory')}  ${s.dim(clean(initialDir))}\n`);
+          step = presetProvider ? (presetSpecialist !== undefined ? (presetPrompt !== undefined ? 4 : 3) : 2) : 1;
+          continue;
+        }
+        const remoteOptions = [
+          ...remoteRepos.map(r => ({
+            id: `remote:${r.path}`,
+            label: r.path,
+            badge: r.plainFolder ? 'plain folder' : (r.name || 'repo'),
+            summary: r.path,
+            repositoryPath: r.path,
+            plainFolder: r.plainFolder,
+            skipIsolation: false,
+          })),
+          {
+            id: 'custom-remote-path',
+            label: 'Enter a remote directory path…',
+            description: `Path on host "${client.hostId}"`,
+            transient: true,
+          },
+        ];
+
+        let selectedRemote = null;
+        if (remoteOptions.length > 1) {
+          const pick = await selectPrompt({
+            title: `Remote directory (${client.hostId})`,
+            items: remoteOptions,
+            initialIndex: 0,
+            allowBack: false,
+            input,
+            output,
+          });
+          if (pick.id !== 'custom-remote-path') {
+            selectedRemote = pick;
+          }
+        }
+        if (!selectedRemote) {
+          const entered = await textPrompt({
+            title: `Remote directory (${client.hostId})`,
+            placeholder: '/path/to/repo on remote host',
+            required: true,
+            allowBack: remoteOptions.length > 1,
+            input,
+            output,
+          });
+          if (entered === BACK) continue;
+          selectedRemote = { repositoryPath: entered, plainFolder: false, skipIsolation: false };
+        }
+        chosenDir = selectedRemote;
+        step = presetProvider ? (presetSpecialist !== undefined ? (presetPrompt !== undefined ? 4 : 3) : 2) : 1;
+        continue;
+      }
+
       if (!dirInfo.exists || !dirInfo.isDir) {
         const entered = await textPrompt({
           title: 'Working directory',

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { CliError } from './errors.mjs';
+import { connectPinnedWss } from './ws-client.mjs';
 
 const invoke = promisify(execFile);
 
@@ -25,7 +26,7 @@ function mapRpcError(fault) {
     return new CliError('permission_denied', fault.message ?? 'The daemon denied this operation.', 3);
   }
   if (fault?.data?.code === 'daemon-not-ready') {
-    return new CliError('unavailable', 'The local Intent daemon is still starting up. Retry shortly.', 4, {
+    return new CliError('unavailable', 'The Intent daemon is still starting up. Retry shortly.', 4, {
       cause: 'daemon-not-ready',
     });
   }
@@ -51,21 +52,37 @@ function mapSocketError(error, socketPath) {
 
 export class DaemonClient {
   #socketPath;
+  #remote;
   #socket = null;
+  #ws = null;
+  #connectedAddress = null;
   #buffer = '';
   #nextId = 1;
   #pending = new Map();
   #connecting = null;
 
-  constructor({ socketPath = resolveSocketPath() } = {}) {
+  constructor({ socketPath = resolveSocketPath(), remote = null } = {}) {
     this.#socketPath = socketPath;
+    this.#remote = remote;
   }
 
   get socketPath() {
     return this.#socketPath;
   }
 
-  async #connect(timeoutMs) {
+  get isRemote() {
+    return Boolean(this.#remote);
+  }
+
+  get hostId() {
+    return this.#remote?.id ?? 'local';
+  }
+
+  get connectedAddress() {
+    return this.#connectedAddress ?? this.#remote?.host ?? null;
+  }
+
+  async #connectUds(timeoutMs) {
     if (this.#socket && !this.#socket.destroyed && this.#socket.writable) {
       return this.#socket;
     }
@@ -89,7 +106,7 @@ export class DaemonClient {
         clearTimeout(timer);
         this.#socket = socket;
         this.#buffer = '';
-        this.#attachListeners(socket);
+        this.#attachUdsListeners(socket);
         resolveSocket(socket);
       });
 
@@ -106,7 +123,82 @@ export class DaemonClient {
     return this.#connecting;
   }
 
-  #attachListeners(socket) {
+  async #connectRemote(timeoutMs) {
+    if (this.#ws && !this.#ws.destroyed) {
+      return this.#ws;
+    }
+    if (this.#connecting) return this.#connecting;
+
+    const remote = this.#remote;
+    const candidates = [...new Set([remote.host, ...(remote.hosts ?? [])].filter(Boolean))];
+    const perHostTimeout = Math.max(2500, Math.min(timeoutMs, Math.ceil(timeoutMs / Math.max(1, candidates.length))));
+
+    this.#connecting = (async () => {
+      let lastError = null;
+      for (const address of candidates) {
+        try {
+          const ws = await connectPinnedWss({
+            hostId: remote.id,
+            address,
+            port: remote.port,
+            fingerprint: remote.fingerprint,
+            token: remote.token,
+            timeoutMs: perHostTimeout,
+            onMessage: text => this.#handleFrameText(text),
+            onClose: ({ error, closeCode, closeReason }) => {
+              if (this.#ws === ws) this.#ws = null;
+              let cliErr;
+              if (closeCode === 1008) {
+                cliErr = new CliError(
+                  'auth_failed',
+                  `Credential was revoked by remote host "${remote.id}". Re-pair with \`intent host pair ${remote.id}\`.`,
+                  3,
+                  { host: remote.id, closeCode, ...(closeReason ? { closeReason } : {}) },
+                );
+              } else {
+                cliErr = new CliError(
+                  'unavailable',
+                  `Remote host "${remote.id}" closed the connection.`,
+                  4,
+                  {
+                    host: remote.id,
+                    ...(closeCode != null ? { closeCode } : {}),
+                    ...(error?.message ? { cause: error.message } : {}),
+                  },
+                );
+              }
+              this.#failAllPending(cliErr);
+            },
+          });
+          this.#ws = ws;
+          this.#connectedAddress = address;
+          return ws;
+        } catch (error) {
+          lastError = error;
+          // Stop immediately on certificate or authentication failures; never probe other IPs.
+          if (error instanceof CliError && error.exitCode === 3) {
+            throw error;
+          }
+        }
+      }
+      throw lastError ?? new CliError('unavailable', `Could not reach remote host "${remote.id}".`, 4);
+    })().finally(() => {
+      this.#connecting = null;
+    });
+
+    return this.#connecting;
+  }
+
+  #failAllPending(error) {
+    const pending = [...this.#pending.values()];
+    this.#pending.clear();
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+  }
+
+  #attachUdsListeners(socket) {
     socket.setEncoding('utf8');
 
     socket.on('data', chunk => {
@@ -116,38 +208,33 @@ export class DaemonClient {
         const line = this.#buffer.slice(0, newlineIndex).trim();
         this.#buffer = this.#buffer.slice(newlineIndex + 1);
         if (!line) continue;
-        this.#handleLine(line);
+        this.#handleFrameText(line);
       }
     });
 
-    const failAll = error => {
+    socket.on('error', error => {
       if (this.#socket === socket) {
         this.#socket = null;
         this.#buffer = '';
       }
-      const pending = [...this.#pending.values()];
-      this.#pending.clear();
-      for (const entry of pending) {
-        clearTimeout(entry.timer);
-        entry.reject(error);
-      }
-    };
-
-    socket.on('error', error => {
-      failAll(mapSocketError(error, this.#socketPath));
+      this.#failAllPending(mapSocketError(error, this.#socketPath));
     });
 
     socket.on('close', () => {
-      failAll(new CliError('unavailable', 'The local Intent daemon closed the connection.', 4, {
+      if (this.#socket === socket) {
+        this.#socket = null;
+        this.#buffer = '';
+      }
+      this.#failAllPending(new CliError('unavailable', 'The local Intent daemon closed the connection.', 4, {
         socketPath: this.#socketPath,
       }));
     });
   }
 
-  #handleLine(line) {
+  #handleFrameText(text) {
     let message;
     try {
-      message = JSON.parse(line);
+      message = JSON.parse(text);
     } catch {
       return;
     }
@@ -166,10 +253,41 @@ export class DaemonClient {
   }
 
   async rpc(method, params = {}, timeoutMs = 15000) {
+    if (this.#remote) {
+      const ws = await this.#connectRemote(timeoutMs);
+      const id = this.#nextId++;
+      const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+
+      return new Promise((resolveCall, rejectCall) => {
+        const timer = setTimeout(() => {
+          if (!this.#pending.delete(id)) return;
+          this.close();
+          rejectCall(new CliError('unavailable', `Timed out waiting for remote host "${this.#remote.id}" to reply to ${method}.`, 4, {
+            host: this.#remote.id,
+            cause: 'Connection timed out',
+          }));
+        }, timeoutMs);
+        timer.unref?.();
+
+        this.#pending.set(id, { resolve: resolveCall, reject: rejectCall, timer });
+        ws.sendText(payload).catch(error => {
+          const entry = this.#pending.get(id);
+          if (!entry) return;
+          this.#pending.delete(id);
+          clearTimeout(entry.timer);
+          this.close();
+          rejectCall(new CliError('unavailable', `Lost connection to remote host "${this.#remote.id}".`, 4, {
+            host: this.#remote.id,
+            cause: error?.message,
+          }));
+        });
+      });
+    }
+
     if (process.platform === 'win32') {
       return this.#rpcViaSubprocess(method, params, timeoutMs);
     }
-    const socket = await this.#connect(timeoutMs);
+    const socket = await this.#connectUds(timeoutMs);
     const id = this.#nextId++;
     const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
 
@@ -222,7 +340,9 @@ export class DaemonClient {
 
   close() {
     const socket = this.#socket;
+    const ws = this.#ws;
     this.#socket = null;
+    this.#ws = null;
     this.#buffer = '';
     for (const entry of this.#pending.values()) {
       clearTimeout(entry.timer);
@@ -230,6 +350,9 @@ export class DaemonClient {
     this.#pending.clear();
     if (socket && !socket.destroyed) {
       socket.destroy();
+    }
+    if (ws && !ws.destroyed) {
+      ws.close(1000);
     }
   }
 }

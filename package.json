@@ -1,12 +1,14 @@
 {
   "name": "@intent-hq/cli",
-  "version": "0.0.0-prototype.3",
+  "version": "0.0.0-prototype.4",
   "private": true,
-  "description": "Local Intent CLI prototype",
+  "description": "Local and remote Intent CLI prototype",
   "bin": { "intent": "intent.mjs" },
   "files": [
     "intent.mjs",
     "transport.mjs",
+    "ws-client.mjs",
+    "hosts.mjs",
     "context.mjs",
     "agent.mjs",
     "format.mjs",
