@@ -5,8 +5,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { DaemonClient } from './transport.mjs';
+import { runNewWorkspaceWizard } from './prompt.mjs';
 
 const runExec = promisify(execFile);
 const CLI_PATH = fileURLToPath(new URL('./intent.mjs', import.meta.url));
@@ -396,6 +399,38 @@ const daemon = await startMockDaemon(socketPath, req => {
     };
   }
 
+  if (method === 'providers.catalog') {
+    return {
+      providers: [
+        { id: 'codex', shortName: 'Codex', displayName: 'OpenAI Codex', visible: true },
+        { id: 'claude-code', shortName: 'Claude Code', displayName: 'Anthropic Claude Code', visible: true },
+        { id: 'opencode', shortName: 'OpenCode', displayName: 'OpenCode', visible: true },
+        { id: 'mock', shortName: 'Mock', displayName: 'Mock', visible: false },
+      ],
+    };
+  }
+
+  if (method === 'settings.list') {
+    return {
+      settings: [
+        { path: 'providers.enabled', value: { codex: true, 'claude-code': true } },
+        { path: 'model.defaultProvider', value: 'codex' },
+        { path: 'model.providerDefaults', value: { codex: 'gpt-6.2-sol' } },
+        { path: 'specialists.default', value: null },
+      ],
+    };
+  }
+
+  if (method === 'specialist.list') {
+    return {
+      specialists: [
+        { id: 'chief-of-staff', name: 'Assistant', hidden: true },
+        { id: 'developer', name: 'Developer', description: 'Implements directly', resolvedModel: params.provider === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet' },
+        { id: 'pr-reviewer', name: 'PR Reviewer', description: 'Reviews pull requests', resolvedModel: params.provider === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet' },
+      ],
+    };
+  }
+
   return { error: { code: -32601, message: `unknown method ${method}` } };
 });
 
@@ -579,9 +614,18 @@ try {
     assert.equal(scrLogs.exitCode, 0, scrLogs.stderr);
     assert.ok(JSON.parse(scrLogs.stdout).data.output.includes('5173'));
 
-    const wsCreate = await runCli(['workspace', 'create', '--repo-path', worktreeA, '--title', 'Created', '--prompt', 'Hello', '--json'], { env: baseEnv });
+    const wsCreate = await runCli([
+      'workspace', 'create', '--repo-path', worktreeA, '--title', 'Created',
+      '--provider', 'codex', '--specialist', 'developer', '--model', 'gpt-6.2-sol', '--prompt', 'Hello', '--json',
+    ], { env: baseEnv });
     assert.equal(wsCreate.exitCode, 0, wsCreate.stderr);
     assert.equal(JSON.parse(wsCreate.stdout).data.workspace.id, 'ws-created');
+    const createCall = daemon.calls.findLast(c => c.method === 'workspace.create');
+    assert.equal(createCall.params.plainFolder, true);
+    assert.equal(createCall.params.initialAgent.provider, 'codex');
+    assert.equal(createCall.params.initialAgent.specialist, 'developer');
+    assert.equal(createCall.params.initialAgent.model, 'gpt-6.2-sol');
+    assert.equal(createCall.params.initialAgent.prompt, 'Hello');
 
     const wsArch = await runCli(['workspace', 'archive', 'ws-alpha', '--json'], { env: baseEnv });
     assert.equal(wsArch.exitCode, 0, wsArch.stderr);
@@ -597,7 +641,63 @@ try {
     assert.equal(JSON.parse(res.stdout).error.code, 'unavailable');
   }
 
-  console.log('ALL 12 E2E SCENARIOS PASSED');
+  // 13. Non-TTY intent new exits cleanly with usage error (exit 2)
+  {
+    const res = await runCli(['new', '--json'], { env: baseEnv, cwd: worktreeA });
+    assert.equal(res.exitCode, 2);
+    assert.equal(JSON.parse(res.stdout).error.code, 'usage');
+  }
+
+  // 14. Interactive new-workspace wizard keyboard navigation (arrows, Esc back, prompt input)
+  {
+    const wizClient = new DaemonClient({ socketPath });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.columns = 100;
+    output.rows = 30;
+    let rendered = '';
+    output.on('data', chunk => { rendered += chunk.toString('utf8'); });
+
+    const wizardPromise = runNewWorkspaceWizard(wizClient, {
+      initialDir: worktreeA,
+      input,
+      output,
+      cwd: worktreeA,
+    });
+
+    const waitTick = () => new Promise(r => setTimeout(r, 35));
+    await waitTick();
+    input.write('\r'); // Step 0: confirm plain folder directory
+    await waitTick();
+    input.write('\x1b[B'); // Step 1: down -> Claude Code
+    await waitTick();
+    input.write('\r'); // Select Claude Code
+    await waitTick();
+    input.write('\x1b'); // Step 2: Esc -> go back to Provider
+    await new Promise(r => setTimeout(r, 90));
+    input.write('\x1b[A'); // Step 1: up -> Codex
+    await waitTick();
+    input.write('\r'); // Select Codex
+    await waitTick();
+    input.write('\x1b[B'); // Step 2: down -> PR Reviewer (from default Developer)
+    await waitTick();
+    input.write('\r'); // Select PR Reviewer
+    await waitTick();
+    input.write('Audit auth middleware\r'); // Step 3: enter initial prompt
+
+    const config = await wizardPromise;
+    wizClient.close();
+    assert.equal(config.repositoryPath, worktreeA);
+    assert.equal(config.plainFolder, true);
+    assert.equal(config.provider, 'codex');
+    assert.equal(config.specialist, 'pr-reviewer');
+    assert.equal(config.prompt, 'Audit auth middleware');
+    assert.ok(rendered.includes('Create Intent workspace'));
+    const lastSpecCall = daemon.calls.findLast(c => c.method === 'specialist.list');
+    assert.equal(lastSpecCall.params.provider, 'codex');
+  }
+
+  console.log('ALL 14 E2E SCENARIOS PASSED');
 } finally {
   await daemon.close();
   rmSync(tempRoot, { recursive: true, force: true });

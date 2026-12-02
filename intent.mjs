@@ -21,6 +21,7 @@ import {
   waitForResult,
 } from './agent.mjs';
 import { print, workspaceGroupFields } from './format.mjs';
+import { expandUserPath, inspectDirectory, runNewWorkspaceWizard } from './prompt.mjs';
 
 const MAX_TEXT_BYTES = 512 * 1024;
 const PAGING = '[--limit N] [--cursor TOKEN]';
@@ -37,6 +38,8 @@ const WORKSPACE_SORT_FIELDS = {
 const workspaceCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 const commandHelp = {
+  new: ['Create a workspace interactively from a directory.', '[DIR] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--title TEXT] [--base REF] [--branch NAME] [--prompt TEXT | --prompt-file PATH | --stdin] [--wait] [--timeout SECONDS]',
+    'Confirms the working directory (git worktree, in-place repo, or plain folder), lets you pick provider and specialist with arrow keys, and prompts for an initial task.'],
   status: ['Show current workspace overview.', '[--workspace ID]',
     'Infers the workspace from the current directory or INTENT_WORKSPACE when --workspace is omitted.'],
   inbox: ['Show agents and workspaces waiting on you.', '[--limit N]',
@@ -57,7 +60,8 @@ const commandHelp = {
                                  Sort workspaces within each group.`],
   'workspace show': ['Show workspace details.', '[WORKSPACE_ID]',
     'Infers the workspace from the current directory or INTENT_WORKSPACE when WORKSPACE_ID is omitted.'],
-  'workspace create': ['Create a workspace for a local repo.', '--repo-path PATH [--title TEXT] [--base REF] [--branch NAME] [--prompt TEXT]'],
+  'workspace create': ['Create a workspace for a local repo or folder.', '[--repo-path PATH] [--title TEXT] [--base REF] [--branch NAME] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--prompt TEXT | --prompt-file PATH | --stdin] [--plain-folder] [--skip-isolation] [--wait] [--timeout SECONDS]',
+    'In an interactive terminal without --repo-path, launches the guided creation wizard (same as intent new).'],
   'workspace archive': ['Archive a workspace and stop active work.', '[WORKSPACE_ID]'],
   'agent list': ['List agents in a workspace.', `[--workspace ID] ${PAGING}`],
   'agent start': ['Start an agent with a prompt.', '[MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--specialist ID] [--model NAME] [--provider NAME] [--effort LEVEL] [--name NAME] [--request-id ID] [--wait] [--timeout SECONDS]',
@@ -97,6 +101,7 @@ Options
   -h, --help       Show help for a group or command.
 
 Examples
+  intent new
   intent status
   intent inbox
   intent agent start "Summarize failing tests" --wait
@@ -194,7 +199,119 @@ async function tryInferWorkspaceId(client) {
   }
 }
 
+async function resolveOptionalPrompt(values) {
+  const sources = [values.prompt !== undefined, Boolean(values['prompt-file']), Boolean(values.stdin)].filter(Boolean).length;
+  if (sources === 0) return undefined;
+  if (sources > 1) usage('Choose one of --prompt, --prompt-file, or --stdin.');
+  if (values.prompt !== undefined) {
+    if (Buffer.byteLength(values.prompt) > MAX_TEXT_BYTES) usage('Prompt must be at most 512 KiB.');
+    return values.prompt.trim();
+  }
+  return readTextInput({
+    stdin: values.stdin,
+    filePath: values['prompt-file'],
+    inlineText: undefined,
+    label: 'Prompt',
+    fileFlag: '--prompt-file',
+  });
+}
+
+async function createWorkspaceFlow(client, values, { interactive, initialDir, json }) {
+  const timeout = parseWaitTimeout(values);
+  if (values['plain-folder'] && values['skip-isolation']) {
+    usage('Choose either --plain-folder or --skip-isolation, not both.');
+  }
+  const presetPrompt = await resolveOptionalPrompt(values);
+  const presetSpecialist = values.specialist !== undefined
+    ? (values.specialist.trim().toLowerCase() === 'general' ? null : values.specialist.trim())
+    : undefined;
+
+  let config;
+  if (interactive) {
+    if (json || !process.stdin.isTTY || !process.stdout.isTTY) {
+      usage('Interactive workspace creation requires a terminal. Pass --repo-path (or use intent workspace create --repo-path PATH) for non-interactive use.');
+    }
+    config = await runNewWorkspaceWizard(client, {
+      initialDir,
+      presetProvider: values.provider?.trim() || undefined,
+      presetSpecialist,
+      presetModel: values.model?.trim() || undefined,
+      presetPrompt,
+    });
+    if (values['plain-folder']) {
+      config.plainFolder = true;
+      config.skipIsolation = false;
+    } else if (values['skip-isolation']) {
+      config.plainFolder = false;
+      config.skipIsolation = true;
+    }
+  } else {
+    const rawPath = values['repo-path'] ?? initialDir;
+    if (!rawPath?.trim()) usage('--repo-path is required.');
+    const resolvedPath = expandUserPath(rawPath);
+    const info = await inspectDirectory(resolvedPath);
+    if (!info.exists || !info.isDir) usage(`Directory not found: ${resolvedPath}`);
+    const plainFolder = Boolean(values['plain-folder']) || (!info.isGit && !values['skip-isolation']);
+    config = {
+      repositoryPath: plainFolder ? info.path : (info.gitRoot ?? info.path),
+      plainFolder,
+      skipIsolation: Boolean(values['skip-isolation']),
+      provider: values.provider?.trim() || null,
+      specialist: presetSpecialist ?? null,
+      model: values.model?.trim() || null,
+      prompt: presetPrompt || null,
+    };
+  }
+
+  const initialAgent = {};
+  if (config.prompt) initialAgent.prompt = config.prompt;
+  if (config.provider) initialAgent.provider = config.provider;
+  if (config.specialist) initialAgent.specialist = config.specialist;
+  if (config.model) initialAgent.model = config.model;
+  if (values.effort?.trim()) initialAgent.reasoningEffort = values.effort.trim();
+
+  const params = {
+    repositoryPath: config.repositoryPath,
+    ...(config.plainFolder ? { plainFolder: true } : {}),
+    ...(!config.plainFolder && config.skipIsolation ? { skipIsolation: true } : {}),
+    ...(values.title ? { title: values.title } : {}),
+    ...(!config.plainFolder && values.base ? { baseRef: values.base } : {}),
+    ...(!config.plainFolder && values.branch ? { branch: values.branch } : {}),
+    ...(Object.keys(initialAgent).length ? { initialAgent } : {}),
+  };
+
+  const result = await client.rpc('workspace.create', params, 60000);
+  const output = {
+    workspace: workspaceFields(result.workspace),
+    ...(result.initialAgent ? { initialAgent: agentFields(result.initialAgent) } : {}),
+  };
+
+  if (timeout !== null && result.initialAgent?.id && config.prompt) {
+    output.result = await waitForResult(
+      client,
+      { workspaceId: result.workspace.id, agentId: result.initialAgent.id },
+      timeout,
+      { requireNewTurn: true },
+    );
+  }
+  return output;
+}
+
+const CREATE_FLAGS = [
+  'title', 'base', 'branch', 'prompt', 'prompt-file', 'stdin',
+  'provider', 'specialist', 'model', 'effort',
+  'plain-folder', 'skip-isolation', 'wait', 'timeout',
+];
+
 const commands = {
+  new: {
+    args: ['dir?'],
+    flags: CREATE_FLAGS,
+    async run(client, values, [dir], { json }) {
+      return createWorkspaceFlow(client, values, { interactive: true, initialDir: dir, json });
+    },
+  },
+
   status: {
     flags: ['workspace'],
     async run(client, values) {
@@ -434,21 +551,10 @@ const commands = {
   },
 
   'workspace create': {
-    flags: ['repo-path', 'title', 'base', 'branch', 'prompt'],
-    async run(client, values) {
-      if (!values['repo-path']?.trim()) usage('--repo-path is required.');
-      const params = {
-        repositoryPath: values['repo-path'].trim(),
-        ...(values.title ? { title: values.title } : {}),
-        ...(values.base ? { baseRef: values.base } : {}),
-        ...(values.branch ? { branch: values.branch } : {}),
-        ...(values.prompt?.trim() ? { initialAgent: { prompt: values.prompt } } : {}),
-      };
-      const result = await client.rpc('workspace.create', params, 30000);
-      return {
-        workspace: workspaceFields(result.workspace),
-        ...(result.initialAgent ? { initialAgent: agentFields(result.initialAgent) } : {}),
-      };
+    flags: ['repo-path', ...CREATE_FLAGS],
+    async run(client, values, _, { json }) {
+      const interactive = !values['repo-path'] && !json && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      return createWorkspaceFlow(client, values, { interactive, initialDir: undefined, json });
     },
   },
 
@@ -809,6 +915,7 @@ const COMMAND_FLAGS = [
   'specialist', 'model', 'provider', 'effort', 'name',
   'tools', 'type', 'heading', 'position', 'status', 'lines',
   'repo-path', 'title', 'base', 'branch', 'prompt',
+  'plain-folder', 'skip-isolation',
 ];
 
 const args = process.argv.slice(2);
@@ -858,6 +965,8 @@ try {
       base: { type: 'string' },
       branch: { type: 'string' },
       prompt: { type: 'string' },
+      'plain-folder': { type: 'boolean' },
+      'skip-isolation': { type: 'boolean' },
     },
   });
 
@@ -887,7 +996,7 @@ try {
       ? defaultLimit
       : parsePositiveInt(values.limit, '--limit', { max: maxLimit });
 
-    const data = await command.run(client, { ...values, limit }, rest);
+    const data = await command.run(client, { ...values, limit }, rest, { json });
     if (json) console.log(JSON.stringify({ schemaVersion: 1, host, data }));
     else print(data, { groupBy: values['group-by'], commandName: name });
   }

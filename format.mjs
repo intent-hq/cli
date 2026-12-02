@@ -199,7 +199,25 @@ function printAgentResult(data) {
   }
 }
 
+function printWorkspaceCreated(data) {
+  const ws = data.workspace;
+  const title = clean(ws.title) || 'Untitled workspace';
+  console.log(`\nCreated workspace ${clean(ws.id)} (${title})`);
+  if (ws.worktreePath) console.log(`  path: ${clean(ws.worktreePath)}`);
+  if (ws.branch) console.log(`  branch: ${clean(ws.branch)}`);
+  if (data.initialAgent) {
+    const a = data.initialAgent;
+    const details = [a.provider, a.model, a.specialist].filter(Boolean).map(clean).join(' · ');
+    console.log(`  agent: ${clean(a.id)}${details ? ` (${details})` : ''}`);
+  }
+  if (data.result) {
+    console.log('');
+    printAgentResult(data.result);
+  }
+}
+
 export function print(data, { groupBy, commandName } = {}) {
+  if (commandName === 'new' || commandName === 'workspace create') return printWorkspaceCreated(data);
   if (commandName === 'status') return printStatus(data);
   if (commandName === 'inbox') return printInbox(data);
   if (commandName === 'search') return printSearch(data);
