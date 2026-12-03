@@ -5,7 +5,8 @@ Command-line interface for working with local and remote [Intent](https://intent
 ## Requirements
 
 - Node.js `>= 20`
-- A running local `intentd` daemon (for `--host local`) or a paired remote `intentd` over pinned WSS
+- For `--host local`: a running local `intentd` daemon (connects directly to `intentd.sock` on Linux/macOS; falls back to `intentd` on `PATH` on Windows)
+- For remote hosts: a paired `intentd` with the WebSocket API enabled (connects over TLS-pinned WSS on all platforms)
 
 ## Install (local development)
 
@@ -24,11 +25,11 @@ intent new
 # Overview of the current workspace (inferred from cwd or INTENT_WORKSPACE)
 intent status
 
-# Cross-workspace triage: pending questions, blockers, proposals, and active streams
+# Cross-workspace triage: pending questions, blockers, agent errors, unread workspaces, active streams
 intent inbox
 
-# Start an agent and wait for completion (surfaces pending questions/blockers)
-intent agent start "Summarize failing tests" --wait
+# Start an agent and wait for completion (surfaces pending questions, blockers, proposals, and reports)
+intent agent start "Summarize failing tests" --specialist developer --wait
 
 # Follow up, inspect logs, or stop a running agent
 intent agent send <AGENT_ID> "Include the root cause" --wait
@@ -37,11 +38,19 @@ intent agent stop <AGENT_ID>
 
 # Notes, tasks, scripts, and full-text search
 intent spec
-intent note add spec "## Findings\n..."
+intent note add spec "Root cause confirmed." --heading "Findings"
+printf '## Findings\n- Root cause confirmed.\n' | intent note add spec --stdin
 intent task list
+intent task update <TASK_ID> --status complete
 intent script list
+intent script logs <SCRIPT_ID> --lines 100
 intent search "sqlite migration"
 ```
+
+## Host and workspace resolution
+
+- **Host selection order:** `--host NAME` → `INTENT_HOST` → configured default (`intent host use`) → `local`. A selected host that fails stays selected (it never falls back silently to `local`).
+- **Workspace resolution order:** `--workspace ID` → `INTENT_WORKSPACE` → current working directory worktree match (local host only). Remote hosts always require `--workspace` or `INTENT_WORKSPACE`.
 
 ## Remote `intentd` hosts
 
@@ -54,6 +63,9 @@ intent host pair studio --use
 # Or pipe via stdin
 printf '%s\n' "$PAIR_URI" | intent host pair studio --stdin --use
 
+# Manual pairing without a URI (reads token from masked prompt or --stdin)
+printf '%s\n' "$TOKEN" | intent host pair studio --address 100.64.1.5 --port 5181 --fingerprint "$FP" --stdin
+
 # Inspect, target, switch, or remove hosts
 intent host list
 intent --host studio workspace list --active
@@ -62,7 +74,62 @@ intent host use local
 intent host remove studio
 ```
 
-Remote connections verify the peer's TLS SHA-256 certificate fingerprint before sending the HTTP Upgrade or `Authorization: Bearer` header. Credentials are stored in the OS keychain (`security` on macOS, `secret-tool` on Linux) with a `0600` file fallback.
+Remote connections verify the peer's TLS SHA-256 certificate fingerprint (timing-safe) **before** sending the HTTP Upgrade or `Authorization: Bearer` header. Credentials are stored in the OS keychain (`security` on macOS, `secret-tool` on Linux) with a `0600` `credentials.json` fallback, and are never written to `hosts.json`, CLI arguments, or command output.
+
+## Command reference
+
+Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` and `--host NAME` work on all commands.
+
+| Command | Description | Key options |
+|---|---|---|
+| `intent new [DIR]` | Guided interactive workspace creation | `--provider`, `--specialist`, `--model`, `--effort`, `--title`, `--base`, `--branch`, `--prompt \| --prompt-file \| --stdin`, `--plain-folder`, `--skip-isolation`, `--wait`, `--timeout` |
+| `intent status` | Current workspace overview (PR, tasks, tokens, agents, active scripts) | `--workspace` |
+| `intent inbox` | Cross-workspace attention triage and active streams | `--limit` |
+| `intent search QUERY` | Full-text search across notes and transcripts (global by default; boosts cwd workspace) | `--workspace`, `--type all\|notes\|messages`, `--limit` |
+| `intent spec` | Read the workspace `spec` note (up to 64 KiB per page) | `--workspace`, `--offset` |
+| `intent host list` | List `local` and paired remote hosts | |
+| `intent host pair NAME` | Pair a remote daemon over pinned WSS | `--stdin`, `--address`, `--port`, `--fingerprint`, `--use` |
+| `intent host use NAME` | Set the default host (`local` or a paired host) | |
+| `intent host remove NAME` | Remove a paired host and delete its credential | |
+| `intent workspace list` | Find and organize workspaces | `--query`, `--state`, `--repo`, `--active`, `--group-by repo\|state`, `--sort title\|repo\|state\|newest\|oldest`, `--limit`, `--cursor` |
+| `intent workspace show [ID]` | Show workspace details | |
+| `intent workspace create` | Create a workspace (launches interactive wizard in a TTY when `--repo-path` is omitted) | `--repo-path`, plus all `intent new` options |
+| `intent workspace archive [ID]` | Archive a workspace and stop active work | |
+| `intent agent list` | List agents in a workspace | `--workspace`, `--limit`, `--cursor` |
+| `intent agent start [MESSAGE]` | Create an agent and send its first prompt (up to 512 KiB) | `--workspace`, `--prompt-file \| --stdin`, `--specialist`, `--model`, `--provider`, `--effort`, `--name`, `--request-id`, `--wait`, `--timeout` |
+| `intent agent send ID [MESSAGE]` | Queue or send a follow-up message | `--workspace`, `--prompt-file \| --stdin`, `--wait`, `--timeout` |
+| `intent agent result ID` | Read latest response or wait for completion (surfaces pending questions, blockers, proposals, and completion reports) | `--workspace`, `--wait`, `--timeout`, `--after-message-id` |
+| `intent agent logs ID` | Read bounded conversation transcript | `--workspace`, `--limit`, `--tools` |
+| `intent agent stop ID` | Stop an active agent | `--workspace` |
+| `intent note list` | List workspace notes | `--workspace`, `--limit`, `--cursor` |
+| `intent note show ID` | Read a workspace note (up to 64 KiB per page) | `--workspace`, `--offset` |
+| `intent note add ID [TEXT]` | Append or prepend Markdown to a note | `--workspace`, `--file \| --stdin`, `--heading`, `--position end\|start` |
+| `intent task list` | List workspace task notes and stats | `--workspace`, `--status`, `--limit`, `--cursor` |
+| `intent task update ID` | Update a task note status (`not_started`, `waiting`, `discussion_needed`, `blocked`, `in_progress`, `review_required`, `complete`, `cancelled`) | `--status`, `--workspace` |
+| `intent script list` | List workspace scripts and runtime status | `--workspace`, `--limit`, `--cursor` |
+| `intent script logs ID` | Read recent log output of a script | `--workspace`, `--lines` |
+
+## Environment variables and paths
+
+| Variable | Purpose |
+|---|---|
+| `INTENT_HOST` | Default host alias when `--host` is omitted |
+| `INTENT_WORKSPACE` | Default workspace ID when `--workspace` is omitted |
+| `INTENTD_SOCKET` | Explicit path to the local `intentd.sock` socket |
+| `INTENTD_DATA_DIR` | Override local daemon data dir (socket defaults to `<data-dir>/intentd.sock`) |
+| `INTENT_CONFIG_DIR` | Override CLI config directory (also uses `0600` file storage instead of OS keychain) |
+| `INTENT_CLI_NO_KEYCHAIN=1` | Store remote bearer tokens in `0600` `credentials.json` instead of the OS keychain |
+| `NO_COLOR` | Disable ANSI colors in interactive prompts |
+
+**Default paths:**
+
+- **Local daemon socket (`intentd.sock`):**
+  - Linux: `$XDG_DATA_HOME/intentd/intentd.sock` (default `~/.local/share/intentd/intentd.sock`)
+  - macOS: `~/Library/Application Support/intentd/intentd.sock`
+- **Host profiles (`hosts.json`) and fallback credentials (`credentials.json`, mode `0600`):**
+  - Linux: `$XDG_CONFIG_HOME/intent/` (default `~/.config/intent/`)
+  - macOS: `~/Library/Application Support/intent-cli/`
+  - Windows: `%APPDATA%\intent-cli\`
 
 ## JSON output & exit codes
 
