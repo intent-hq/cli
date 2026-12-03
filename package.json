@@ -2,8 +2,15 @@
   "name": "@intent-hq/cli",
   "version": "0.0.0-prototype.4",
   "private": true,
-  "description": "Local and remote Intent CLI prototype",
+  "description": "Local and remote Intent CLI",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/intent-hq/cli.git"
+  },
   "bin": { "intent": "intent.mjs" },
+  "scripts": {
+    "test": "node test-e2e.mjs"
+  },
   "files": [
     "intent.mjs",
     "transport.mjs",
