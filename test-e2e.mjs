@@ -504,6 +504,17 @@ const daemon = await startMockDaemon(socketPath, req => {
     return { ok: true, noteId: params.noteId, convertedCount: 0 };
   }
 
+  if (method === 'note.setContent') {
+    state.notes[params.noteId].content = params.content;
+    return {
+      ok: true,
+      noteId: params.noteId,
+      title: state.notes[params.noteId].title,
+      rev: (params.expectedVersion ?? 0) + 1,
+      convertedCount: 0,
+    };
+  }
+
   if (method === 'task.list') {
     const filtered = params.status ? state.tasks.filter(t => t.status === params.status) : state.tasks;
     return { tasks: filtered, stats: { total: 2, completed: 1, inProgress: 1 }, nextToken: null };
@@ -954,7 +965,111 @@ try {
     }
   }
 
-  console.log('ALL 19 E2E SCENARIOS PASSED');
+  // 20. specialist list + --specialist validation with suggestions
+  {
+    const listRes = await runCli(['specialist', 'list', '--provider', 'codex', '--json'], { env: baseEnv });
+    assert.equal(listRes.exitCode, 0, listRes.stderr);
+    const listBody = JSON.parse(listRes.stdout);
+    assert.equal(listBody.data.specialists.length, 2);
+    assert.equal(listBody.data.specialists[0].id, 'developer');
+
+    const badSpecRes = await runCli(['agent', 'start', 'hi', '--specialist', 'dev', '--json'], {
+      env: baseEnv,
+      cwd: worktreeANested,
+    });
+    assert.equal(badSpecRes.exitCode, 2);
+    const badBody = JSON.parse(badSpecRes.stdout);
+    assert.equal(badBody.error.code, 'usage');
+    assert.ok(badBody.error.message.includes('developer'), 'Should suggest developer');
+    assert.deepEqual(badBody.error.details.suggestions, ['developer']);
+  }
+
+  // 21. note set replaces content with confirmReplacement + expectedVersion and documented JSON fields
+  {
+    const setRes = await runCli(
+      ['note', 'set', 'spec', '# Replaced Spec', '--force', '--expected-version', '3', '--json'],
+      { env: baseEnv, cwd: worktreeANested },
+    );
+    assert.equal(setRes.exitCode, 0, setRes.stderr);
+    const setBody = JSON.parse(setRes.stdout);
+    assert.equal(setBody.data.ok, true);
+    assert.equal(setBody.data.rev, 4);
+    assert.equal(setBody.data.convertedTasks, 0);
+    const setCall = daemon.calls.findLast(c => c.method === 'note.setContent');
+    assert.equal(setCall.params.confirmReplacement, true);
+    assert.equal(setCall.params.expectedVersion, 3);
+    assert.equal(state.notes.spec.content, '# Replaced Spec');
+  }
+
+  // 22. intent status outside any workspace falls back cleanly instead of failing
+  {
+    const outsideDir = join(tempRoot, 'outside');
+    mkdirSync(outsideDir, { recursive: true });
+    const stRes = await runCli(['status', '--json'], { env: baseEnv, cwd: outsideDir });
+    assert.equal(stRes.exitCode, 0, stRes.stderr);
+    const stBody = JSON.parse(stRes.stdout);
+    assert.equal(stBody.data.inWorkspace, false);
+    assert.equal(stBody.data.workspaceSource, 'none');
+    assert.equal(stBody.data.workspaces.length, 1);
+    assert.equal(stBody.data.workspaces[0].id, 'ws-alpha');
+  }
+
+  // 23 & 24. Real git repo: --pr linking (number via origin + full URL) and branch-already-checked-out preflight detection
+  {
+    const gitRepo = join(tempRoot, 'real-repo');
+    mkdirSync(gitRepo, { recursive: true });
+    await runExec('git', ['init', '-b', 'feat/already-open'], { cwd: gitRepo });
+    await runExec('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepo });
+    await runExec('git', ['config', 'user.name', 'Test'], { cwd: gitRepo });
+    await runExec('git', ['remote', 'add', 'origin', 'git@github.com:intent-hq/billing.git'], { cwd: gitRepo });
+    await runExec('git', ['commit', '--allow-empty', '-m', 'init'], { cwd: gitRepo });
+
+    // Branch already checked out at gitRepo -> fails fast with branch_checked_out
+    const conflictRes = await runCli([
+      'workspace', 'create', '--repo-path', gitRepo, '--branch', 'feat/already-open', '--json',
+    ], { env: baseEnv });
+    assert.equal(conflictRes.exitCode, 1);
+    const conflictBody = JSON.parse(conflictRes.stdout);
+    assert.equal(conflictBody.error.code, 'branch_checked_out');
+    assert.ok(conflictBody.error.details.checkedOutAt.endsWith('real-repo'));
+
+    // --pr 1149 resolves owner/repo from origin and sends PR contextLinks
+    const prRes = await runCli([
+      'workspace', 'create', '--repo-path', gitRepo, '--pr', '1149', '--json',
+    ], { env: baseEnv });
+    assert.equal(prRes.exitCode, 0, prRes.stderr);
+    const prCall = daemon.calls.findLast(c => c.method === 'workspace.create');
+    assert.deepEqual(prCall.params.contextLinks, [{
+      kind: 'pr',
+      url: 'https://github.com/intent-hq/billing/pull/1149',
+      owner: 'intent-hq',
+      repo: 'billing',
+      number: 1149,
+    }]);
+
+    // --pr with --skip-isolation rejected up front
+    const badPrRes = await runCli([
+      'workspace', 'create', '--repo-path', gitRepo, '--pr', '1149', '--skip-isolation', '--json',
+    ], { env: baseEnv });
+    assert.equal(badPrRes.exitCode, 2);
+  }
+
+  // 25. Rich help covers defaults, flags, and JSON shapes
+  {
+    const wsHelp = await runCli(['workspace', 'create', '-h'], { env: baseEnv });
+    assert.equal(wsHelp.exitCode, 0);
+    assert.ok(wsHelp.stdout.includes('--skip-isolation'));
+    assert.ok(wsHelp.stdout.includes('--plain-folder'));
+    assert.ok(wsHelp.stdout.includes('--pr'));
+    assert.ok(wsHelp.stdout.includes('JSON data:'));
+
+    const noteHelp = await runCli(['note', 'add', '-h'], { env: baseEnv });
+    assert.equal(noteHelp.exitCode, 0);
+    assert.ok(noteHelp.stdout.includes('note set'));
+    assert.ok(noteHelp.stdout.includes('JSON data:'));
+  }
+
+  console.log('ALL 25 E2E SCENARIOS PASSED');
 } finally {
   await daemon.close();
   rmSync(tempRoot, { recursive: true, force: true });

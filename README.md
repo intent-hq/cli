@@ -22,8 +22,11 @@ intent --version
 # Guided workspace creation from any directory (worktree, in-place, or plain folder)
 intent new
 
-# Overview of the current workspace (inferred from cwd or INTENT_WORKSPACE)
+# Overview of the current workspace (or active workspaces when outside a worktree)
 intent status
+
+# List available specialists and resolved models
+intent specialist list
 
 # Cross-workspace triage: pending questions, blockers, agent errors, unread workspaces, active streams
 intent inbox
@@ -40,6 +43,7 @@ intent agent stop <AGENT_ID>
 intent spec
 intent note add spec "Root cause confirmed." --heading "Findings"
 printf '## Findings\n- Root cause confirmed.\n' | intent note add spec --stdin
+intent note set spec --file new-spec.md --force
 intent task list
 intent task update <TASK_ID> --status complete
 intent script list
@@ -82,8 +86,8 @@ Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` 
 
 | Command | Description | Key options |
 |---|---|---|
-| `intent new [DIR]` | Guided interactive workspace creation | `--provider`, `--specialist`, `--model`, `--effort`, `--title`, `--base`, `--branch`, `--prompt \| --prompt-file \| --stdin`, `--plain-folder`, `--skip-isolation`, `--wait`, `--timeout` |
-| `intent status` | Current workspace overview (PR, tasks, tokens, agents, active scripts) | `--workspace` |
+| `intent new [DIR]` | Guided interactive workspace creation | `--provider`, `--specialist`, `--model`, `--effort`, `--title`, `--base`, `--branch`, `--pr`, `--prompt \| --prompt-file \| --stdin`, `--plain-folder`, `--skip-isolation`, `--wait`, `--timeout` |
+| `intent status` | Current workspace overview (falls back to active workspaces outside a worktree) | `--workspace` |
 | `intent inbox` | Cross-workspace attention triage and active streams | `--limit` |
 | `intent search QUERY` | Full-text search across notes and transcripts (global by default; boosts cwd workspace) | `--workspace`, `--type all\|notes\|messages`, `--limit` |
 | `intent spec` | Read the workspace `spec` note (up to 64 KiB per page) | `--workspace`, `--offset` |
@@ -91,9 +95,10 @@ Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` 
 | `intent host pair NAME` | Pair a remote daemon over pinned WSS | `--stdin`, `--address`, `--port`, `--fingerprint`, `--use` |
 | `intent host use NAME` | Set the default host (`local` or a paired host) | |
 | `intent host remove NAME` | Remove a paired host and delete its credential | |
+| `intent specialist list` | List available specialists and resolved models | `--provider` |
 | `intent workspace list` | Find and organize workspaces | `--query`, `--state`, `--repo`, `--active`, `--group-by repo\|state`, `--sort title\|repo\|state\|newest\|oldest`, `--limit`, `--cursor` |
 | `intent workspace show [ID]` | Show workspace details | |
-| `intent workspace create` | Create a workspace (launches interactive wizard in a TTY when `--repo-path` is omitted) | `--repo-path`, plus all `intent new` options |
+| `intent workspace create` | Create a workspace (launches interactive wizard in a TTY when `--repo-path` is omitted; checks for already-checked-out branches) | `--repo-path`, `--pr NUM\|URL`, plus all `intent new` options |
 | `intent workspace archive [ID]` | Archive a workspace and stop active work | |
 | `intent agent list` | List agents in a workspace | `--workspace`, `--limit`, `--cursor` |
 | `intent agent start [MESSAGE]` | Create an agent and send its first prompt (up to 512 KiB) | `--workspace`, `--prompt-file \| --stdin`, `--specialist`, `--model`, `--provider`, `--effort`, `--name`, `--request-id`, `--wait`, `--timeout` |
@@ -103,7 +108,8 @@ Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` 
 | `intent agent stop ID` | Stop an active agent | `--workspace` |
 | `intent note list` | List workspace notes | `--workspace`, `--limit`, `--cursor` |
 | `intent note show ID` | Read a workspace note (up to 64 KiB per page) | `--workspace`, `--offset` |
-| `intent note add ID [TEXT]` | Append or prepend Markdown to a note | `--workspace`, `--file \| --stdin`, `--heading`, `--position end\|start` |
+| `intent note add ID [TEXT]` | Append or prepend Markdown to a note (never replaces) | `--workspace`, `--file \| --stdin`, `--heading`, `--position end\|start` |
+| `intent note set ID [TEXT]` | Replace the full content of a note | `--workspace`, `--file \| --stdin`, `--force`, `--expected-version` |
 | `intent task list` | List workspace task notes and stats | `--workspace`, `--status`, `--limit`, `--cursor` |
 | `intent task update ID` | Update a task note status (`not_started`, `waiting`, `discussion_needed`, `blocked`, `in_progress`, `review_required`, `complete`, `cancelled`) | `--status`, `--workspace` |
 | `intent script list` | List workspace scripts and runtime status | `--workspace`, `--limit`, `--cursor` |
@@ -150,4 +156,4 @@ Pass `--json` to any command for a single versioned JSON object (`{"schemaVersio
 npm test
 ```
 
-Runs `test-e2e.mjs` against in-process mock UDS and self-signed EC P-256 TLS/WSS daemons (19 end-to-end scenarios).
+Runs `test-e2e.mjs` against in-process mock UDS and self-signed EC P-256 TLS/WSS daemons (25 end-to-end scenarios).

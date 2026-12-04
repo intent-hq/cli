@@ -79,6 +79,88 @@ export async function inspectDirectory(rawPath, cwd = process.cwd()) {
   }
 }
 
+export async function findBranchWorktree(gitRoot, branchName) {
+  if (!gitRoot || !branchName) return null;
+  const target = branchName.replace(/^refs\/heads\//, '').trim();
+  if (!target) return null;
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'worktree', 'list', '--porcelain'], {
+      timeout: 3000,
+    });
+    let currentPath = null;
+    for (const rawLine of stdout.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) {
+        currentPath = null;
+        continue;
+      }
+      if (line.startsWith('worktree ')) {
+        currentPath = line.slice('worktree '.length).trim();
+      } else if (line.startsWith('branch refs/heads/') && currentPath) {
+        const checkedOut = line.slice('branch refs/heads/'.length).trim();
+        if (checkedOut === target) return currentPath;
+      }
+    }
+  } catch {
+    // Ignore if git worktree query fails; let daemon handle it.
+  }
+  return null;
+}
+
+export function parseGithubRepoFromRemote(remoteUrl) {
+  const raw = String(remoteUrl ?? '').trim();
+  const httpsMatch = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(raw);
+  if (httpsMatch) return { owner: httpsMatch[1], repo: httpsMatch[2] };
+  const sshMatch = /^(?:ssh:\/\/)?git@github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(raw);
+  if (sshMatch) return { owner: sshMatch[1], repo: sshMatch[2] };
+  return null;
+}
+
+export async function resolvePrContextLink(rawPr, gitRoot = null) {
+  const trimmed = String(rawPr ?? '').trim();
+  if (!trimmed) return null;
+
+  const urlMatch = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(trimmed);
+  if (urlMatch) {
+    const number = Number(urlMatch[3]);
+    if (!Number.isSafeInteger(number) || number < 1) return null;
+    const owner = urlMatch[1];
+    const repo = urlMatch[2];
+    return {
+      kind: 'pr',
+      url: `https://github.com/${owner}/${repo}/pull/${number}`,
+      owner,
+      repo,
+      number,
+    };
+  }
+
+  const numMatch = /^#?(\d+)$/.exec(trimmed);
+  if (numMatch) {
+    const number = Number(numMatch[1]);
+    if (!Number.isSafeInteger(number) || number < 1) return null;
+    if (!gitRoot) return { needsFullUrl: true, number };
+    try {
+      const { stdout } = await execFileAsync('git', ['-C', gitRoot, 'remote', 'get-url', 'origin'], {
+        timeout: 3000,
+      });
+      const parsed = parseGithubRepoFromRemote(stdout.trim());
+      if (!parsed) return { needsFullUrl: true, number };
+      return {
+        kind: 'pr',
+        url: `https://github.com/${parsed.owner}/${parsed.repo}/pull/${number}`,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        number,
+      };
+    } catch {
+      return { needsFullUrl: true, number };
+    }
+  }
+
+  return null;
+}
+
 export async function selectPrompt({
   title,
   subtitle,

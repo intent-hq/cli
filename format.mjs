@@ -58,6 +58,21 @@ function printTable(columns, items) {
 }
 
 function printStatus(data) {
+  if (data.inWorkspace === false) {
+    const scope = data.repoName
+      ? `Not inside a workspace worktree. Active workspaces for ${clean(data.repoName)}:`
+      : 'Not inside a workspace worktree. Active workspaces:';
+    console.log(scope);
+    if (!data.workspaces?.length) {
+      console.log('  None found.');
+    } else {
+      console.log('');
+      printWorkspaces(data.workspaces);
+    }
+    if (data.hint) console.log(`\n${clean(data.hint)}`);
+    return;
+  }
+
   const ws = data.workspace;
   const title = clean(ws.title) || 'Untitled workspace';
   console.log(`${title} (${clean(ws.id)})`);
@@ -205,6 +220,10 @@ function printWorkspaceCreated(data) {
   console.log(`\nCreated workspace ${clean(ws.id)} (${title})`);
   if (ws.worktreePath) console.log(`  path: ${clean(ws.worktreePath)}`);
   if (ws.branch) console.log(`  branch: ${clean(ws.branch)}`);
+  if (ws.activePullRequest?.number) {
+    const pr = ws.activePullRequest;
+    console.log(`  pr: #${clean(pr.number)}${pr.status ? ` (${clean(pr.status)})` : ''}${pr.url ? ` ${clean(pr.url)}` : ''}`);
+  }
   if (data.initialAgent) {
     const a = data.initialAgent;
     const details = [a.provider, a.model, a.specialist].filter(Boolean).map(clean).join(' · ');
@@ -262,6 +281,16 @@ export function print(data, { groupBy, commandName } = {}) {
   }
   if (commandName === 'script logs') {
     console.log(cleanMultiline(data.output));
+    return;
+  }
+  if (commandName === 'specialist list') {
+    printTable([
+      { label: 'ID', get: sp => sp.id },
+      { label: 'NAME', get: sp => sp.name || '-' },
+      { label: 'MODEL', get: sp => sp.resolvedModel || '-' },
+      { label: 'DESCRIPTION', get: sp => sp.description || '-' },
+    ], data.specialists);
+    console.log('\nPass --specialist <ID> (or "general" for no specialist role).');
     return;
   }
   if (commandName === 'agent list') {

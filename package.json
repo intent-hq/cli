@@ -1,6 +1,6 @@
 {
   "name": "@intent-hq/cli",
-  "version": "0.0.0-prototype.4",
+  "version": "0.0.0-prototype.5",
   "private": true,
   "description": "Local and remote Intent CLI",
   "repository": {

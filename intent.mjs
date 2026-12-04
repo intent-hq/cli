@@ -32,7 +32,14 @@ import {
   setDefaultHost,
   validateHostName,
 } from './hosts.mjs';
-import { expandUserPath, inspectDirectory, runNewWorkspaceWizard, textPrompt } from './prompt.mjs';
+import {
+  expandUserPath,
+  findBranchWorktree,
+  inspectDirectory,
+  resolvePrContextLink,
+  runNewWorkspaceWizard,
+  textPrompt,
+} from './prompt.mjs';
 
 const MAX_TEXT_BYTES = 512 * 1024;
 const PAGING = '[--limit N] [--cursor TOKEN]';
@@ -49,21 +56,50 @@ const WORKSPACE_SORT_FIELDS = {
 const workspaceCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 const commandHelp = {
-  new: ['Create a workspace interactively from a directory.', '[DIR] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--title TEXT] [--base REF] [--branch NAME] [--prompt TEXT | --prompt-file PATH | --stdin] [--wait] [--timeout SECONDS]',
-    'Confirms the working directory (git worktree, in-place repo, or plain folder), lets you pick provider and specialist with arrow keys, and prompts for an initial task.'],
-  status: ['Show current workspace overview.', '[--workspace ID]',
-    'Infers the workspace from the current directory or INTENT_WORKSPACE when --workspace is omitted.'],
+  new: ['Create a workspace interactively from a directory.', '[DIR] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--title TEXT] [--base REF] [--branch NAME] [--pr NUM|URL] [--prompt TEXT | --prompt-file PATH | --stdin] [--plain-folder] [--skip-isolation] [--wait] [--timeout SECONDS]',
+    `Confirms the working directory (isolated git worktree, in-place repo, or plain folder), lets you pick provider and specialist with arrow keys, and prompts for an optional initial task.
+
+  --pr NUM|URL      Link a GitHub PR at creation (defaults --branch/--base from the PR head/base).
+  --plain-folder    Treat the directory as a non-git folder (no worktree, branch, or PR linkage).
+  --skip-isolation  Work directly inside the git checkout instead of creating a separate worktree.
+  --wait            Wait for the initial agent turn to finish (requires a prompt).
+
+JSON data: { workspace, initialAgent?, result? }`],
+  status: ['Show current workspace overview (or active workspaces when outside a worktree).', '[--workspace ID]',
+    `Infers the workspace from the current directory or INTENT_WORKSPACE when --workspace is omitted.
+Outside a workspace worktree, lists active workspaces for the current repository (or host) instead of failing.
+
+JSON data (in workspace):  { inWorkspace: true, workspaceSource, workspace, tasks, tokenUsage, agents, scripts }
+JSON data (outside):       { inWorkspace: false, workspaceSource: "none", repoName?, workspaces, hint }`],
   inbox: ['Show agents and workspaces waiting on you.', '[--limit N]',
-    'Lists pending questions, blockers, proposals, workspaces needing attention, and active streams.'],
+    `Lists pending questions, attention/blocker requests, agent errors, unread/review-required workspaces, and currently active streams.
+
+JSON data: { attention: [...], activeStreams: [...] }`],
   search: ['Search notes and agent transcripts.', 'QUERY [--workspace ID] [--type all|notes|messages] [--limit N]',
-    'Searches across all workspaces by default, softly boosting the current workspace when detected.'],
+    `Searches across all workspaces by default, softly boosting the current workspace when detected.
+
+JSON data: { query, type, results: [...] }`],
   spec: ['Read the workspace Spec note.', '[--workspace ID] [--offset BYTES]',
-    'Shortcut for intent note show spec.'],
-  'host list': ['Show local and paired remote hosts.'],
+    `Shortcut for \`intent note show spec\`. Reads up to 64 KiB of Markdown per call.
+
+JSON data: { workspaceId, id, title, content, nextContentOffset }`],
+  'host list': ['Show local and paired remote hosts.', '',
+    'JSON data: { defaultHost, hosts: [{ id, default, transport, endpoint, fingerprint, credentialStorage? }] }'],
   'host pair': ['Pair a remote Intent daemon over pinned WSS.', 'NAME [--stdin] [--address HOST] [--port PORT] [--fingerprint SHA256] [--use]',
-    'Prompts securely (or reads --stdin) for an intent://pair?... URI from `intentd pair` on the remote host.\nVerifies the TLS SHA-256 certificate fingerprint before sending credentials and stores the token securely.\nFor manual pairing, pass --address, --port, and --fingerprint, then provide the token via prompt or --stdin.'],
-  'host use': ['Set the default host (local or a paired host).', 'NAME'],
-  'host remove': ['Remove a paired remote host and delete its credential.', 'NAME'],
+    `Prompts securely (or reads --stdin) for an intent://pair?... URI from \`intentd pair\` on the remote host.
+Verifies the TLS SHA-256 certificate fingerprint before sending credentials and stores the token securely.
+For manual pairing, pass --address, --port, and --fingerprint, then provide the token via prompt or --stdin.
+
+JSON data: { id, host, hosts, port, endpoint, fingerprint, credentialStorage, default, principal? }`],
+  'host use': ['Set the default host (local or a paired host).', 'NAME',
+    'JSON data: { defaultHost }'],
+  'host remove': ['Remove a paired remote host and delete its credential.', 'NAME',
+    'JSON data: { removed, defaultHost, resetDefaultToLocal }'],
+  'specialist list': ['List available specialists on the selected host.', '[--provider NAME]',
+    `Lists non-hidden specialists (pass --provider to see each specialist's resolved model for that provider).
+Pass --specialist <ID> (or "general" for no specialist role) to \`agent start\`, \`workspace create\`, or \`new\`.
+
+JSON data: { specialists: [{ id, name, description, resolvedModel, resolvedProvider }] }`],
   'workspace list': ['Find workspaces.', `[--query TEXT] [--state STATE] [--repo NAME] [--active] ${PAGING}`,
     `Search by title, ID, repository name, or branch. Fetches full daemon pages up to ${WORKSPACE_LIST_LIMIT} matches.
 
@@ -72,30 +108,82 @@ const commandHelp = {
   --repo NAME                    Filter by repository name (substring match).
   --group-by repo|state          Group the returned workspaces.
   --sort title|repo|state|newest|oldest
-                                 Sort workspaces within each group.`],
+                                 Sort workspaces within each group.
+
+JSON data: { workspaces: [...], nextCursor }`],
   'workspace show': ['Show workspace details.', '[WORKSPACE_ID]',
-    'Infers the workspace from the current directory or INTENT_WORKSPACE when WORKSPACE_ID is omitted.'],
-  'workspace create': ['Create a workspace for a local repo or folder.', '[--repo-path PATH] [--title TEXT] [--base REF] [--branch NAME] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--prompt TEXT | --prompt-file PATH | --stdin] [--plain-folder] [--skip-isolation] [--wait] [--timeout SECONDS]',
-    'In an interactive terminal without --repo-path, launches the guided creation wizard (same as intent new).'],
-  'workspace archive': ['Archive a workspace and stop active work.', '[WORKSPACE_ID]'],
-  'agent list': ['List agents in a workspace.', `[--workspace ID] ${PAGING}`],
-  'agent start': ['Start an agent with a prompt.', '[MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--specialist ID] [--model NAME] [--provider NAME] [--effort LEVEL] [--name NAME] [--request-id ID] [--wait] [--timeout SECONDS]',
-    'Sends prompt text directly over the local socket (up to 512 KiB). Use --wait to return the completed response or attention state.'],
+    `Infers the workspace from the current directory or INTENT_WORKSPACE when WORKSPACE_ID is omitted.
+
+JSON data: { id, title, repositoryName, branch, state, status, activity, attention, archived, statusMessage, worktreePath, activePullRequest }`],
+  'workspace create': ['Create a workspace for a local repo or folder.', '[--repo-path PATH] [--title TEXT] [--base REF] [--branch NAME] [--pr NUM|URL] [--provider NAME] [--specialist ID] [--model NAME] [--effort LEVEL] [--prompt TEXT | --prompt-file PATH | --stdin] [--plain-folder] [--skip-isolation] [--wait] [--timeout SECONDS]',
+    `Creates an isolated git worktree by default (or a plain-folder workspace if the path is not a git repo).
+Without --repo-path in an interactive terminal, launches the guided creation wizard (same as \`intent new\`).
+An initial agent is created only when --prompt/--prompt-file/--stdin or an agent flag (--provider/--specialist/--model/--effort) is supplied; without a prompt, no turn starts automatically.
+
+  --plain-folder    Treat the path as an ordinary folder with no git worktree, branch, or PR linkage.
+  --skip-isolation  Use the existing git checkout in place instead of creating a new worktree.
+  --pr NUM|URL      Link a GitHub PR (e.g. 1149 or https://github.com/owner/repo/pull/1149); defaults --branch/--base to the PR head/base.
+  --specialist ID   Validate and assign a specialist (run \`intent specialist list\` to inspect IDs).
+  --wait            Wait for the initial agent turn to finish (requires a prompt).
+
+JSON data: { workspace, initialAgent?, result? }`],
+  'workspace archive': ['Archive a workspace and stop active work.', '[WORKSPACE_ID]',
+    'Stops active agent turns, hooks, PR monitors, and scripts, and marks the workspace archived.\n\nJSON data: { id, title, archived, status, ... }'],
+  'agent list': ['List agents in a workspace.', `[--workspace ID] ${PAGING}`,
+    'JSON data: { workspaceId, agents: [{ id, name, state, turnInFlight, provider, model, specialist, attention?, lastMessageId? }], nextCursor }'],
+  'agent start': ['Create a new agent and run its first prompt.', '[MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--specialist ID] [--model NAME] [--provider NAME] [--effort LEVEL] [--name NAME] [--request-id ID] [--wait] [--timeout SECONDS]',
+    `Creates a new agent using the workspace's default provider/model (unless overridden) and immediately submits the prompt (up to 512 KiB) as its first turn.
+Returns the agent ID and submission receipt immediately unless --wait is passed.
+Run \`intent specialist list\` to see valid --specialist IDs.
+
+  --request-id ID   Idempotency key for agent creation only; inspect the workspace before retrying after unknown delivery.
+  --wait            Wait until the first turn finishes or pauses for input/attention (default timeout: 300s).
+
+JSON data (default): { workspaceId, agentId, state, messageId, turnId, requestId }
+JSON data (--wait):  { id, name, state, outcome, messageId, response, completionReport?, attentionDetails?, requestId, turnId }`],
   'agent send': ['Send a follow-up to an agent.', 'AGENT_ID [MESSAGE] [--workspace ID] [--prompt-file PATH | --stdin] [--wait] [--timeout SECONDS]',
-    'Messages queue behind active work. With --wait, waits for a new response after this send settles.'],
+    `Sends a follow-up message (queues automatically if the agent is busy).
+With --wait, captures the pre-send baseline so it waits for the new turn rather than returning an earlier reply.
+
+JSON data (default): { workspaceId, agentId, state, messageId, turnId }
+JSON data (--wait):  { id, name, state, outcome, messageId, response, completionReport?, attentionDetails?, turnId }`],
   'agent result': ['Show an agent response or wait for completion.', 'AGENT_ID [--workspace ID] [--wait] [--timeout SECONDS] [--after-message-id ID]',
-    'With --wait, returns the persisted response and surfaces pending questions, blockers, proposals, or completion reports.'],
-  'agent logs': ['Show recent conversation messages.', 'AGENT_ID [--workspace ID] [--limit N] [--tools]'],
-  'agent stop': ['Stop an active agent.', 'AGENT_ID [--workspace ID]'],
-  'note list': ['List notes in a workspace.', `[--workspace ID] ${PAGING}`],
+    `Without --wait, returns the daemon's current preview (up to 8 KiB, may be live).
+With --wait, waits for active/queued work to settle and returns the persisted response plus pending questions, blockers, proposals, or completion reports.
+
+JSON data (default): { id, name, state, turnInFlight, preview, previewMayBeLive, completionReport?, attentionDetails? }
+JSON data (--wait):  { id, name, state, outcome, messageId, response, completionReport?, attentionDetails? }`],
+  'agent logs': ['Show recent conversation messages.', 'AGENT_ID [--workspace ID] [--limit N] [--tools]',
+    'Reads bounded persisted user/assistant turns. Pass --tools to list tool call names per turn.\n\nJSON data: { workspaceId, agentId, turnInFlight, totalMessages, messages: [{ id, role, createdAt, text, toolCalls? }] }'],
+  'agent stop': ['Stop an active agent.', 'AGENT_ID [--workspace ID]',
+    'Gracefully interrupts an in-flight agent turn.\n\nJSON data: { workspaceId, agentId, stopped }'],
+  'note list': ['List notes in a workspace.', `[--workspace ID] ${PAGING}`,
+    'JSON data: { workspaceId, notes: [{ id, title }], nextCursor }'],
   'note show': ['Read a workspace note.', 'NOTE_ID [--workspace ID] [--offset BYTES]',
-    'Shows up to 64 KiB of Markdown. Use --offset to continue.'],
-  'note add': ['Append content to a workspace note.', 'NOTE_ID [TEXT] [--workspace ID] [--file PATH | --stdin] [--heading TEXT] [--position end|start]'],
-  'task list': ['List task notes in a workspace.', `[--workspace ID] [--status STATUS] ${PAGING}`],
+    `Shows up to 64 KiB of Markdown. If truncated, use the returned nextContentOffset with --offset to continue.
+
+JSON data: { workspaceId, id, title, content, nextContentOffset }`],
+  'note add': ['Append (or prepend) content to a workspace note.', 'NOTE_ID [TEXT] [--workspace ID] [--file PATH | --stdin] [--heading TEXT] [--position end|start]',
+    `Appends Markdown without overwriting existing content (use --position start to prepend, or \`intent note set\` to replace the entire note).
+Any \`@@@task\` blocks in the added Markdown auto-convert into linked task notes.
+
+JSON data: { workspaceId, noteId, ok, convertedTasks }`],
+  'note set': ['Replace the full content of a workspace note.', 'NOTE_ID [TEXT] [--workspace ID] [--file PATH | --stdin] [--force] [--expected-version REV]',
+    `Replaces the entire note content (unlike \`note add\`, which appends).
+By default, the daemon guards against shrinking a note by more than 50%; pass --force to confirm intentional large reductions.
+Pass --expected-version REV to enable three-way merge against concurrent edits.
+
+JSON data: { workspaceId, noteId, title, rev, ok, convertedTasks }`],
+  'task list': ['List task notes in a workspace.', `[--workspace ID] [--status STATUS] ${PAGING}`,
+    'JSON data: { workspaceId, tasks: [{ id, title, status, specLinked }], stats: { total, completed, inProgress }, nextCursor }'],
   'task update': ['Update a task note status.', 'TASK_ID --status STATUS [--workspace ID]',
-    `Valid statuses: ${[...TASK_STATUSES].join(', ')}.`],
-  'script list': ['List scripts in a workspace.', `[--workspace ID] ${PAGING}`],
-  'script logs': ['Show recent output of a script.', 'SCRIPT_ID [--workspace ID] [--lines N]'],
+    `Valid statuses: ${[...TASK_STATUSES].join(', ')}.
+
+JSON data: { workspaceId, taskId, status, ok, advisory? }`],
+  'script list': ['List scripts in a workspace.', `[--workspace ID] ${PAGING}`,
+    'JSON data: { workspaceId, scripts: [{ id, name, mode, status, detectedUrl }], nextCursor }'],
+  'script logs': ['Show recent output of a script.', 'SCRIPT_ID [--workspace ID] [--lines N]',
+    'Reads the newest N lines (default 100, max 10000) from the latest run log.\n\nJSON data: { workspaceId, scriptId, output }'],
 };
 
 const commandList = Object.entries(commandHelp)
@@ -233,17 +321,61 @@ async function resolveOptionalPrompt(values) {
   });
 }
 
+async function validateSpecialist(client, specialistId, provider) {
+  if (!specialistId) return null;
+  const trimmed = String(specialistId).trim();
+  if (!trimmed || trimmed.toLowerCase() === 'general') return null;
+
+  let res;
+  try {
+    res = await client.rpc('specialist.list', provider ? { provider } : {});
+  } catch {
+    // Older daemons without specialist.list: let the daemon validate directly.
+    return trimmed;
+  }
+  const visible = (res?.specialists ?? []).filter(s => !s.hidden);
+  if (!visible.length) return trimmed;
+
+  const exact = visible.find(s => s.id === trimmed);
+  if (exact) return exact.id;
+
+  const lower = trimmed.toLowerCase();
+  const suggestions = visible
+    .filter(s =>
+      s.id.toLowerCase().includes(lower) ||
+      lower.includes(s.id.toLowerCase()) ||
+      String(s.name ?? '').toLowerCase().includes(lower),
+    )
+    .map(s => s.id);
+  const available = visible.map(s => s.id);
+  const hint = suggestions.length
+    ? `Did you mean: ${suggestions.join(', ')}?`
+    : `Available specialists: ${available.join(', ')} (or "general").`;
+  throw new CliError('usage', `Unknown specialist "${trimmed}". ${hint} Run \`intent specialist list\` to inspect specialists.`, 2, {
+    specialist: trimmed,
+    ...(suggestions.length ? { suggestions } : {}),
+    available,
+  });
+}
+
 async function createWorkspaceFlow(client, values, { interactive, initialDir, json }) {
   const timeout = parseWaitTimeout(values);
   if (values['plain-folder'] && values['skip-isolation']) {
     usage('Choose either --plain-folder or --skip-isolation, not both.');
   }
+  if (values.pr && (values['plain-folder'] || values['skip-isolation'])) {
+    usage('--pr cannot be combined with --plain-folder or --skip-isolation.');
+  }
   const presetPrompt = await resolveOptionalPrompt(values);
-  const presetSpecialist = values.specialist !== undefined
+  const rawSpecialist = values.specialist !== undefined
     ? (values.specialist.trim().toLowerCase() === 'general' ? null : values.specialist.trim())
     : undefined;
+  const presetSpecialist = rawSpecialist
+    ? await validateSpecialist(client, rawSpecialist, values.provider?.trim())
+    : rawSpecialist;
 
   let config;
+  let gitRootForChecks = null;
   if (interactive) {
     if (json || !process.stdin.isTTY || !process.stdout.isTTY) {
       usage('Interactive workspace creation requires a terminal. Pass --repo-path (or use intent workspace create --repo-path PATH) for non-interactive use.');
@@ -261,6 +393,9 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
     } else if (values['skip-isolation']) {
       config.plainFolder = false;
       config.skipIsolation = true;
+    }
+    if (!client.isRemote && !config.plainFolder) {
+      gitRootForChecks = config.repositoryPath;
     }
   } else {
     const rawPath = values['repo-path'] ?? initialDir;
@@ -280,6 +415,7 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
       const info = await inspectDirectory(resolvedPath);
       if (!info.exists || !info.isDir) usage(`Directory not found: ${resolvedPath}`);
       const plainFolder = Boolean(values['plain-folder']) || (!info.isGit && !values['skip-isolation']);
+      gitRootForChecks = plainFolder ? null : info.gitRoot;
       config = {
         repositoryPath: plainFolder ? info.path : (info.gitRoot ?? info.path),
         plainFolder,
@@ -289,6 +425,33 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
         model: values.model?.trim() || null,
         prompt: presetPrompt || null,
       };
+    }
+  }
+
+  let contextLinks;
+  if (values.pr) {
+    if (config.plainFolder || config.skipIsolation) {
+      usage('--pr requires an isolated git worktree (cannot be combined with plain-folder or in-place mode).');
+    }
+    const prLink = await resolvePrContextLink(values.pr, gitRootForChecks);
+    if (!prLink) {
+      usage('--pr must be a GitHub PR number (e.g. 1149) or URL (https://github.com/owner/repo/pull/1149).');
+    }
+    if (prLink.needsFullUrl) {
+      usage(`Could not infer GitHub owner/repo from origin for PR #${prLink.number}. Pass the full URL: --pr https://github.com/OWNER/REPO/pull/${prLink.number}`);
+    }
+    contextLinks = [prLink];
+  }
+
+  if (!client.isRemote && !config.plainFolder && !config.skipIsolation && values.branch && gitRootForChecks) {
+    const checkedOutAt = await findBranchWorktree(gitRootForChecks, values.branch);
+    if (checkedOutAt) {
+      throw new CliError(
+        'branch_checked_out',
+        `Branch "${values.branch}" is already checked out at ${checkedOutAt}. Git refuses to check out the same branch in two worktrees.\nSwitch that checkout away first (e.g. \`git -C "${checkedOutAt}" switch --detach\`), or pass --skip-isolation to use it in place.`,
+        1,
+        { branch: values.branch, checkedOutAt },
+      );
     }
   }
 
@@ -306,6 +469,7 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
     ...(values.title ? { title: values.title } : {}),
     ...(!config.plainFolder && values.base ? { baseRef: values.base } : {}),
     ...(!config.plainFolder && values.branch ? { branch: values.branch } : {}),
+    ...(contextLinks ? { contextLinks } : {}),
     ...(Object.keys(initialAgent).length ? { initialAgent } : {}),
   };
 
@@ -327,7 +491,7 @@ async function createWorkspaceFlow(client, values, { interactive, initialDir, js
 }
 
 const CREATE_FLAGS = [
-  'title', 'base', 'branch', 'prompt', 'prompt-file', 'stdin',
+  'title', 'base', 'branch', 'pr', 'prompt', 'prompt-file', 'stdin',
   'provider', 'specialist', 'model', 'effort',
   'plain-folder', 'skip-isolation', 'wait', 'timeout',
 ];
@@ -344,7 +508,43 @@ const commands = {
   status: {
     flags: ['workspace'],
     async run(client, values) {
-      const { workspaceId, source } = await resolveWorkspace(client, values.workspace);
+      let resolved;
+      try {
+        resolved = await resolveWorkspace(client, values.workspace);
+      } catch (error) {
+        // Explicit --workspace or INTENT_WORKSPACE errors stay fatal; only cwd inference falls back.
+        if (values.workspace !== undefined || process.env.INTENT_WORKSPACE?.trim()) {
+          throw error;
+        }
+        const dirInfo = client.isRemote ? null : await inspectDirectory(process.cwd());
+        const { workspaces } = await listWorkspacePages(client, {
+          limit: 50,
+          filter: row => !row.archived,
+          includeArchived: false,
+        });
+        let matched = workspaces;
+        let repoName = null;
+        if (dirInfo?.isGit && dirInfo.gitRoot) {
+          const repoBase = dirInfo.gitRoot.split('/').filter(Boolean).at(-1);
+          const sameRepo = workspaces.filter(w =>
+            w.repositoryPath === dirInfo.gitRoot ||
+            (repoBase && String(w.repositoryName ?? '').toLowerCase() === repoBase.toLowerCase()),
+          );
+          if (sameRepo.length) {
+            matched = sameRepo;
+            repoName = sameRepo[0].repositoryName ?? repoBase;
+          }
+        }
+        return {
+          inWorkspace: false,
+          workspaceSource: 'none',
+          ...(repoName ? { repoName } : {}),
+          workspaces: matched.map(workspaceFields),
+          hint: 'Run inside a workspace worktree, or pass --workspace <ID>.',
+        };
+      }
+
+      const { workspaceId, source } = resolved;
       const [{ workspace }, agentRes, taskRes, scriptRes] = await Promise.all([
         client.rpc('workspace.get', { workspaceId }),
         client.rpc('agent.list', { workspaceId, limit: 100 }),
@@ -359,6 +559,7 @@ const commands = {
         detectedUrl: s.runtime?.detectedUrl ?? null,
       }));
       return {
+        inWorkspace: true,
         workspaceSource: source,
         workspace: workspaceFields(workspace),
         tasks: taskRes?.stats ?? workspace.taskStats ?? null,
@@ -619,6 +820,23 @@ const commands = {
     },
   },
 
+  'specialist list': {
+    flags: ['provider'],
+    async run(client, { provider }) {
+      const res = await client.rpc('specialist.list', provider ? { provider } : {});
+      const specialists = (res?.specialists ?? [])
+        .filter(s => !s.hidden)
+        .map(s => ({
+          id: s.id,
+          name: s.name ?? s.id,
+          description: s.description ?? null,
+          resolvedModel: s.resolvedModel ?? null,
+          resolvedProvider: s.resolvedProvider ?? null,
+        }));
+      return { specialists };
+    },
+  },
+
   'workspace list': {
     flags: ['query', 'state', 'repo', 'active', 'limit', 'cursor', 'group-by', 'sort'],
     async run(client, { query, state, repo, active, limit, cursor, 'group-by': group, sort }) {
@@ -729,13 +947,16 @@ const commands = {
         fileFlag: '--prompt-file',
       });
       const { workspaceId } = await resolveWorkspace(client, values.workspace);
+      const validatedSpecialist = values.specialist !== undefined
+        ? await validateSpecialist(client, values.specialist, values.provider?.trim())
+        : null;
       const requestId = values['request-id'] ?? randomUUID();
       if (!requestId.trim()) usage('--request-id must contain text.');
 
       const createParams = {
         workspaceId,
         idempotencyKey: requestId,
-        ...(values.specialist ? { specialistId: values.specialist } : {}),
+        ...(validatedSpecialist ? { specialistId: validatedSpecialist } : {}),
         ...(values.model ? { model: values.model } : {}),
         ...(values.provider ? { provider: values.provider } : {}),
         ...(values.effort ? { reasoningEffort: values.effort } : {}),
@@ -926,7 +1147,45 @@ const commands = {
         workspaceId,
         noteId: result.noteId ?? noteId,
         ok: Boolean(result.ok ?? true),
-        ...(result.convertedCount ? { convertedTasks: result.convertedCount } : {}),
+        convertedTasks: result.convertedCount ?? 0,
+      };
+    },
+  },
+
+  'note set': {
+    args: ['id', 'message?'],
+    flags: ['workspace', 'file', 'stdin', 'force', 'expected-version'],
+    async run(client, values, [noteId, text]) {
+      const content = await readTextInput({
+        stdin: values.stdin,
+        filePath: values.file,
+        inlineText: text,
+        label: 'Note content',
+        fileFlag: '--file',
+      });
+      const expectedVersion = values['expected-version'] === undefined
+        ? undefined
+        : (() => {
+            if (!/^\d+$/.test(String(values['expected-version']))) {
+              usage('--expected-version must be a non-negative integer.');
+            }
+            return Number(values['expected-version']);
+          })();
+      const { workspaceId } = await resolveWorkspace(client, values.workspace);
+      const result = await client.rpc('note.setContent', {
+        workspaceId,
+        noteId,
+        content,
+        ...(values.force ? { confirmReplacement: true } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      });
+      return {
+        workspaceId,
+        noteId: result.noteId ?? noteId,
+        title: result.title ?? null,
+        rev: result.rev ?? null,
+        ok: Boolean(result.ok ?? true),
+        convertedTasks: result.convertedCount ?? 0,
       };
     },
   },
@@ -1046,9 +1305,10 @@ const COMMAND_FLAGS = [
   'offset', 'wait', 'timeout', 'after-message-id',
   'specialist', 'model', 'provider', 'effort', 'name',
   'tools', 'type', 'heading', 'position', 'status', 'lines',
-  'repo-path', 'title', 'base', 'branch', 'prompt',
+  'repo-path', 'title', 'base', 'branch', 'pr', 'prompt',
   'plain-folder', 'skip-isolation',
   'address', 'port', 'fingerprint', 'use',
+  'force', 'expected-version',
 ];
 
 const args = process.argv.slice(2);
@@ -1097,6 +1357,7 @@ try {
       title: { type: 'string' },
       base: { type: 'string' },
       branch: { type: 'string' },
+      pr: { type: 'string' },
       prompt: { type: 'string' },
       'plain-folder': { type: 'boolean' },
       'skip-isolation': { type: 'boolean' },
@@ -1104,6 +1365,8 @@ try {
       port: { type: 'string' },
       fingerprint: { type: 'string' },
       use: { type: 'boolean' },
+      force: { type: 'boolean' },
+      'expected-version': { type: 'string' },
     },
   });
 
