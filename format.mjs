@@ -251,6 +251,8 @@ export function print(data, { groupBy, commandName } = {}) {
     console.log(`Paired remote host ${clean(data.id)} (${clean(data.endpoint)})`);
     console.log(`  fingerprint: ${clean(data.fingerprint)}`);
     console.log(`  credential:  ${clean(data.credentialStorage)}`);
+    if (data.connectedVia) console.log(`  connected:   ${clean(data.connectedVia)}`);
+    if (data.tailcat) console.log('  tailcat:     configured');
     if (data.principal?.role) console.log(`  role:        ${clean(data.principal.role)}`);
     if (data.default) console.log('  default:     yes');
     else console.log(`  next:        intent --host ${clean(data.id)} workspace list`);

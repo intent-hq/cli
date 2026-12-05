@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { CliError } from './errors.mjs';
+import { createTailcatTunnel, ensureTailcatBinary } from './tailcat.mjs';
 import { connectPinnedWss } from './ws-client.mjs';
 
 const invoke = promisify(execFile);
@@ -55,7 +56,9 @@ export class DaemonClient {
   #remote;
   #socket = null;
   #ws = null;
+  #tunnel = null;
   #connectedAddress = null;
+  #connectedVia = null;
   #buffer = '';
   #nextId = 1;
   #pending = new Map();
@@ -80,6 +83,10 @@ export class DaemonClient {
 
   get connectedAddress() {
     return this.#connectedAddress ?? this.#remote?.host ?? null;
+  }
+
+  get connectedVia() {
+    return this.#connectedVia;
   }
 
   async #connectUds(timeoutMs) {
@@ -131,13 +138,44 @@ export class DaemonClient {
 
     const remote = this.#remote;
     const candidates = [...new Set([remote.host, ...(remote.hosts ?? [])].filter(Boolean))];
-    const perHostTimeout = Math.max(2500, Math.min(timeoutMs, Math.ceil(timeoutMs / Math.max(1, candidates.length))));
+    const totalAttempts = candidates.length + (remote.tcAddress ? 1 : 0);
+    const perHostTimeout = Math.max(2500, Math.min(timeoutMs, Math.ceil(timeoutMs / Math.max(1, totalAttempts))));
+
+    const makeOnClose = (wsRef, tunnelRef = null) => ({ error, closeCode, closeReason }) => {
+      if (this.#ws === wsRef) this.#ws = null;
+      if (tunnelRef) {
+        if (this.#tunnel === tunnelRef) this.#tunnel = null;
+        tunnelRef.close();
+      }
+      let cliErr;
+      if (closeCode === 1008) {
+        cliErr = new CliError(
+          'auth_failed',
+          `Credential was revoked by remote host "${remote.id}". Re-pair with \`intent host pair ${remote.id}\`.`,
+          3,
+          { host: remote.id, closeCode, ...(closeReason ? { closeReason } : {}) },
+        );
+      } else {
+        cliErr = new CliError(
+          'unavailable',
+          `Remote host "${remote.id}" closed the connection.`,
+          4,
+          {
+            host: remote.id,
+            ...(closeCode != null ? { closeCode } : {}),
+            ...(error?.message ? { cause: error.message } : {}),
+          },
+        );
+      }
+      this.#failAllPending(cliErr);
+    };
 
     this.#connecting = (async () => {
       let lastError = null;
       for (const address of candidates) {
         try {
-          const ws = await connectPinnedWss({
+          let ws;
+          ws = await connectPinnedWss({
             hostId: remote.id,
             address,
             port: remote.port,
@@ -145,33 +183,11 @@ export class DaemonClient {
             token: remote.token,
             timeoutMs: perHostTimeout,
             onMessage: text => this.#handleFrameText(text),
-            onClose: ({ error, closeCode, closeReason }) => {
-              if (this.#ws === ws) this.#ws = null;
-              let cliErr;
-              if (closeCode === 1008) {
-                cliErr = new CliError(
-                  'auth_failed',
-                  `Credential was revoked by remote host "${remote.id}". Re-pair with \`intent host pair ${remote.id}\`.`,
-                  3,
-                  { host: remote.id, closeCode, ...(closeReason ? { closeReason } : {}) },
-                );
-              } else {
-                cliErr = new CliError(
-                  'unavailable',
-                  `Remote host "${remote.id}" closed the connection.`,
-                  4,
-                  {
-                    host: remote.id,
-                    ...(closeCode != null ? { closeCode } : {}),
-                    ...(error?.message ? { cause: error.message } : {}),
-                  },
-                );
-              }
-              this.#failAllPending(cliErr);
-            },
+            onClose: info => makeOnClose(ws)(info),
           });
           this.#ws = ws;
           this.#connectedAddress = address;
+          this.#connectedVia = 'direct';
           return ws;
         } catch (error) {
           lastError = error;
@@ -181,6 +197,40 @@ export class DaemonClient {
           }
         }
       }
+
+      if (remote.tcAddress) {
+        let tunnel = null;
+        try {
+          const binaryPath = await ensureTailcatBinary();
+          tunnel = await createTailcatTunnel({
+            tcAddress: remote.tcAddress,
+            remotePort: remote.port,
+            binaryPath,
+          });
+          let ws;
+          ws = await connectPinnedWss({
+            hostId: remote.id,
+            address: '127.0.0.1',
+            port: tunnel.localPort,
+            fingerprint: remote.fingerprint,
+            token: remote.token,
+            timeoutMs: Math.max(perHostTimeout, 6000),
+            onMessage: text => this.#handleFrameText(text),
+            onClose: info => makeOnClose(ws, tunnel)(info),
+          });
+          this.#tunnel = tunnel;
+          this.#ws = ws;
+          this.#connectedVia = 'tailcat';
+          return ws;
+        } catch (error) {
+          tunnel?.close();
+          if (error instanceof CliError && error.exitCode === 3) {
+            throw error;
+          }
+          lastError = error;
+        }
+      }
+
       throw lastError ?? new CliError('unavailable', `Could not reach remote host "${remote.id}".`, 4);
     })().finally(() => {
       this.#connecting = null;
@@ -341,8 +391,10 @@ export class DaemonClient {
   close() {
     const socket = this.#socket;
     const ws = this.#ws;
+    const tunnel = this.#tunnel;
     this.#socket = null;
     this.#ws = null;
+    this.#tunnel = null;
     this.#buffer = '';
     for (const entry of this.#pending.values()) {
       clearTimeout(entry.timer);
@@ -354,5 +406,6 @@ export class DaemonClient {
     if (ws && !ws.destroyed) {
       ws.close(1000);
     }
+    tunnel?.close();
   }
 }

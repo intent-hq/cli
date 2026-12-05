@@ -87,6 +87,18 @@ intent host remove studio
 
 Remote connections verify the peer's TLS SHA-256 certificate fingerprint (timing-safe) **before** sending the HTTP Upgrade or `Authorization: Bearer` header. Credentials are stored in the OS keychain (`security` on macOS, `secret-tool` on Linux) with a `0600` `credentials.json` fallback, and are never written to `hosts.json`, CLI arguments, or command output.
 
+### Tailcat tunnels (`tc=`)
+
+If the remote daemon runs the Tailcat tunnel sidecar (`server.tunnel.enabled = true`), `intentd pair` includes `&tc=<addr>` in the pairing URI. `intent host pair` saves the Tailcat address (without printing it) and automatically falls back to Tailcat when direct host addresses are unreachable, keeping the same TLS SHA-256 fingerprint pinning and bearer auth over the tunnel.
+
+When a Tailcat connection is needed, the CLI locates `tailcat` in this order:
+1. `TAILCAT_BIN` or `INTENTD_TAILCAT_BIN`
+2. Cached binary in `<config-dir>/bin/tailcat-0.4.0/`
+3. Next to `intentd` on `PATH` (`libexec/tailcat` or `tailcat`)
+4. Standard Intent desktop app install paths (`/Applications/Intent.app/...`, `/opt/Intent/...`, `%LOCALAPPDATA%\Programs\Intent\...`)
+5. `tailcat` on `PATH`
+6. On Linux and Windows (`x64`/`arm64`), lazy-downloads the pinned checksum-verified `tailscale/tailcat` `v0.4.0` release archive into `<config-dir>/bin/tailcat-0.4.0/` (set `INTENT_CLI_NO_TAILCAT_DOWNLOAD=1` to disable).
+
 ## Command reference
 
 Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` and `--host NAME` work on all commands.
@@ -99,7 +111,7 @@ Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` 
 | `intent search QUERY` | Full-text search across notes and transcripts (global by default; boosts cwd workspace) | `--workspace`, `--type all\|notes\|messages`, `--limit` |
 | `intent spec` | Read the workspace `spec` note (up to 64 KiB per page) | `--workspace`, `--offset` |
 | `intent host list` | List `local` and paired remote hosts | |
-| `intent host pair NAME` | Pair a remote daemon over pinned WSS | `--stdin`, `--address`, `--port`, `--fingerprint`, `--use` |
+| `intent host pair NAME` | Pair a remote daemon over pinned WSS (with optional Tailcat tunnel) | `--stdin`, `--address`, `--tc`, `--port`, `--fingerprint`, `--use` |
 | `intent host use NAME` | Set the default host (`local` or a paired host) | |
 | `intent host remove NAME` | Remove a paired host and delete its credential | |
 | `intent specialist list` | List available specialists and resolved models | `--provider` |
@@ -132,6 +144,8 @@ Run `intent -h` or `intent <command> -h` for full syntax. Global flags `--json` 
 | `INTENTD_DATA_DIR` | Override local daemon data dir (socket defaults to `<data-dir>/intentd.sock`) |
 | `INTENT_CONFIG_DIR` | Override CLI config directory (also uses `0600` file storage instead of OS keychain) |
 | `INTENT_CLI_NO_KEYCHAIN=1` | Store remote bearer tokens in `0600` `credentials.json` instead of the OS keychain |
+| `TAILCAT_BIN` / `INTENTD_TAILCAT_BIN` | Explicit path to the `tailcat` binary for `tc=` tunnels |
+| `INTENT_CLI_NO_TAILCAT_DOWNLOAD=1` | Disable lazy downloading of the pinned `tailcat` binary |
 | `NO_COLOR` | Disable ANSI colors in interactive prompts |
 
 **Default paths:**
@@ -163,4 +177,4 @@ Pass `--json` to any command for a single versioned JSON object (`{"schemaVersio
 pnpm test
 ```
 
-Runs `test-e2e.mjs` against in-process mock UDS and self-signed EC P-256 TLS/WSS daemons (25 end-to-end scenarios).
+Runs `test-e2e.mjs` against in-process mock UDS and self-signed EC P-256 TLS/WSS daemons (27 end-to-end scenarios, including Tailcat tunneling and checksum-verified lazy download).
