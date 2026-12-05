@@ -4,15 +4,22 @@ Command-line interface for working with local and remote [Intent](https://intent
 
 ## Requirements
 
-- Node.js `>= 20`
+- Node.js `>= 20` and `pnpm >= 10`
 - For `--host local`: a running local `intentd` daemon (connects directly to `intentd.sock` on Linux/macOS; falls back to `intentd` on `PATH` on Windows)
 - For remote hosts: a paired `intentd` with the WebSocket API enabled (connects over TLS-pinned WSS on all platforms)
 
 ## Install (local development)
 
 ```sh
-npm pack
-npm install -g ./intent-hq-cli-*.tgz
+pnpm pack
+pnpm add -g ./intent-hq-cli-*.tgz
+intent --version
+```
+
+Or link directly from a local checkout:
+
+```sh
+pnpm link --global
 intent --version
 ```
 
@@ -153,7 +160,7 @@ Pass `--json` to any command for a single versioned JSON object (`{"schemaVersio
 ## Testing
 
 ```sh
-npm test
+pnpm test
 ```
 
 Runs `test-e2e.mjs` against in-process mock UDS and self-signed EC P-256 TLS/WSS daemons (25 end-to-end scenarios).
