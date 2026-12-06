@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { DaemonClient } from './transport.mjs';
 import { runNewWorkspaceWizard } from './prompt.mjs';
+import { ensureTailcatBinary, findExistingTailcat } from './tailcat.mjs';
 
 const runExec = promisify(execFile);
 const CLI_PATH = fileURLToPath(new URL('./intent.mjs', import.meta.url));
@@ -960,6 +961,57 @@ try {
 
       const useRes = await runCli(['host', 'use', 'local', '--json'], { env: baseEnv });
       assert.equal(useRes.exitCode, 0);
+
+      // 26. Tailcat tunnel: pair via tc= URI (no direct host), redact tcAddress from output, run RPC over fake tailcat pipe, preserve tcAddress on re-pair
+      {
+        const fakeTailcat = join(tempRoot, 'fake-tailcat');
+        writeFileSync(fakeTailcat, `#!/usr/bin/env node
+const net = require('node:net');
+const [tcAddr, portStr] = process.argv.slice(2);
+if (tcAddr !== 'tc-secret-addr-123') process.exit(2);
+const sock = net.connect({ host: '127.0.0.1', port: Number(portStr) });
+process.stdin.pipe(sock);
+sock.pipe(process.stdout);
+sock.on('close', () => process.exit(0));
+sock.on('error', () => process.exit(1));
+`, { mode: 0o755 });
+        chmodSync(fakeTailcat, 0o755);
+
+        const tcEnv = { ...baseEnv, TAILCAT_BIN: fakeTailcat };
+        const tcUri = `intent://pair?v=1&port=${wssDaemon.port}&fp=${certFp}&token=${remoteToken}&tc=tc-secret-addr-123`;
+        const tcPair = await runCli(['host', 'pair', 'tcbox', '--stdin', '--json'], {
+          env: tcEnv,
+          stdin: `${tcUri}\n`,
+        });
+        assert.equal(tcPair.exitCode, 0, tcPair.stderr);
+        assert.ok(!tcPair.stdout.includes('tc-secret-addr-123'), 'tcAddress must never appear in stdout');
+        assert.ok(!tcPair.stdout.includes(remoteToken), 'token must never appear in stdout');
+        const tcBody = JSON.parse(tcPair.stdout);
+        assert.equal(tcBody.data.tailcat, true);
+        assert.equal(tcBody.data.connectedVia, 'tailcat');
+
+        const tcList = await runCli(['--host', 'tcbox', 'workspace', 'list', '--json'], { env: tcEnv });
+        assert.equal(tcList.exitCode, 0, tcList.stderr);
+        assert.equal(JSON.parse(tcList.stdout).data.workspaces[0].id, 'ws-alpha');
+
+        // Re-pair tcbox with direct host and NO tc= -> preserves previously saved tcAddress
+        const directRePair = `intent://pair?v=1&host=127.0.0.1&port=${wssDaemon.port}&fp=${certFp}&token=${remoteToken}`;
+        const rePairRes = await runCli(['host', 'pair', 'tcbox', '--stdin', '--json'], {
+          env: tcEnv,
+          stdin: `${directRePair}\n`,
+        });
+        assert.equal(rePairRes.exitCode, 0, rePairRes.stderr);
+        assert.equal(JSON.parse(rePairRes.stdout).data.tailcat, true);
+        assert.equal(JSON.parse(rePairRes.stdout).data.connectedVia, 'direct');
+
+        const hostsAfter = await runCli(['host', 'list', '--json'], { env: tcEnv });
+        assert.ok(!hostsAfter.stdout.includes('tc-secret-addr-123'), 'host list must never leak tcAddress');
+        const tcEntry = JSON.parse(hostsAfter.stdout).data.hosts.find(h => h.id === 'tcbox');
+        assert.equal(tcEntry.tailcat, true);
+        assert.equal(tcEntry.transport, 'wss+tailcat');
+
+        await runCli(['host', 'remove', 'tcbox', '--json'], { env: tcEnv });
+      }
     } finally {
       await wssDaemon.close();
     }
@@ -1069,7 +1121,92 @@ try {
     assert.ok(noteHelp.stdout.includes('JSON data:'));
   }
 
-  console.log('ALL 25 E2E SCENARIOS PASSED');
+  // 27. Tailcat binary discovery (adjacent to intentd) and checksum-verified lazy download + caching
+  {
+    const fakeBinRoot = join(tempRoot, 'fake-path');
+    const fakeLibexec = join(fakeBinRoot, 'libexec');
+    mkdirSync(fakeLibexec, { recursive: true });
+    writeFileSync(join(fakeBinRoot, 'intentd'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(fakeLibexec, 'tailcat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const foundAdjacent = findExistingTailcat({
+      env: { PATH: fakeBinRoot },
+      platform: 'linux',
+      configDir: join(tempRoot, 'empty-cfg'),
+    });
+    assert.equal(foundAdjacent, join(fakeLibexec, 'tailcat'));
+
+    // Build a real .tar.gz archive and verify SHA-256 check, extraction, caching, and opt-out
+    const archiveSrc = join(tempRoot, 'tc-archive-src');
+    mkdirSync(archiveSrc, { recursive: true });
+    writeFileSync(join(archiveSrc, 'tailcat'), '#!/bin/sh\necho lazy-tailcat\n', { mode: 0o755 });
+    const tarPath = join(tempRoot, 'tailcat_test.tar.gz');
+    await runExec('tar', ['-czf', tarPath, '-C', archiveSrc, 'tailcat']);
+    const tarBytes = readFileSync(tarPath);
+    const tarSha = createHash('sha256').update(tarBytes).digest('hex');
+
+    const lazyCfg = join(tempRoot, 'lazy-cfg');
+    let fetches = 0;
+    const mockFetch = async () => {
+      fetches++;
+      return { ok: true, status: 200, arrayBuffer: async () => tarBytes };
+    };
+
+    // Opt-out via INTENT_CLI_NO_TAILCAT_DOWNLOAD=1
+    await assert.rejects(
+      () => ensureTailcatBinary({
+        env: { PATH: '', INTENT_CLI_NO_TAILCAT_DOWNLOAD: '1' },
+        platform: 'linux',
+        arch: 'x64',
+        configDir: lazyCfg,
+        fetchImpl: mockFetch,
+        prebuiltMap: { 'linux-x64': { asset: 'tailcat_test.tar.gz', sha256: tarSha } },
+      }),
+      err => err.code === 'unavailable' && err.exitCode === 4,
+    );
+    assert.equal(fetches, 0);
+
+    // SHA-256 mismatch aborts before extraction
+    await assert.rejects(
+      () => ensureTailcatBinary({
+        env: { PATH: '' },
+        platform: 'linux',
+        arch: 'x64',
+        configDir: lazyCfg,
+        fetchImpl: mockFetch,
+        prebuiltMap: { 'linux-x64': { asset: 'tailcat_test.tar.gz', sha256: '0'.repeat(64) } },
+        stderr: { write() {} },
+      }),
+      err => err.message.includes('SHA-256'),
+    );
+    assert.equal(fetches, 1);
+
+    // Valid SHA-256 downloads, extracts, and caches for subsequent calls
+    const downloadedPath = await ensureTailcatBinary({
+      env: { PATH: '' },
+      platform: 'linux',
+      arch: 'x64',
+      configDir: lazyCfg,
+      fetchImpl: mockFetch,
+      prebuiltMap: { 'linux-x64': { asset: 'tailcat_test.tar.gz', sha256: tarSha } },
+      stderr: { write() {} },
+    });
+    assert.equal(fetches, 2);
+    assert.ok(statSync(downloadedPath).isFile());
+
+    const cachedPath = await ensureTailcatBinary({
+      env: { PATH: '' },
+      platform: 'linux',
+      arch: 'x64',
+      configDir: lazyCfg,
+      fetchImpl: mockFetch,
+      prebuiltMap: { 'linux-x64': { asset: 'tailcat_test.tar.gz', sha256: tarSha } },
+      stderr: { write() {} },
+    });
+    assert.equal(cachedPath, downloadedPath);
+    assert.equal(fetches, 2, 'Second call must reuse cached tailcat binary without downloading');
+  }
+
+  console.log('ALL 27 E2E SCENARIOS PASSED');
 } finally {
   await daemon.close();
   rmSync(tempRoot, { recursive: true, force: true });

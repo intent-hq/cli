@@ -1,6 +1,6 @@
 {
   "name": "@intent-hq/cli",
-  "version": "0.0.0-prototype.5",
+  "version": "0.0.0-prototype.6",
   "private": true,
   "description": "Local and remote Intent CLI",
   "packageManager": "pnpm@10.30.3",
@@ -16,6 +16,7 @@
     "intent.mjs",
     "transport.mjs",
     "ws-client.mjs",
+    "tailcat.mjs",
     "hosts.mjs",
     "context.mjs",
     "agent.mjs",
