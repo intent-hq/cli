@@ -83,7 +83,8 @@ export function parsePairingUri(rawInput) {
 
   const rawHosts = parsed.searchParams.get('host') ?? '';
   const hosts = rawHosts.split(',').map(h => h.trim()).filter(Boolean);
-  if (!hosts.length) usage('Pairing URI is missing a host address.');
+  const tcAddress = (parsed.searchParams.get('tc') ?? '').trim() || null;
+  if (!hosts.length && !tcAddress) usage('Pairing URI is missing both host and tc addresses.');
 
   const rawPort = parsed.searchParams.get('port') ?? '';
   if (!/^\d+$/.test(rawPort)) usage('Pairing URI has an invalid port.');
@@ -98,7 +99,7 @@ export function parsePairingUri(rawInput) {
   const token = (parsed.searchParams.get('token') ?? '').trim();
   if (!token) usage('Pairing URI is missing an authentication token.');
 
-  return { hosts, port, fingerprint, token };
+  return { hosts, tcAddress, port, fingerprint, token };
 }
 
 function readConfig(env = process.env) {
@@ -265,11 +266,13 @@ export function listConfiguredHosts(localSocketPath, env = process.env) {
     fingerprint: null,
   }];
   for (const [id, entry] of Object.entries(config.hosts)) {
+    const hasTailcat = Boolean(entry.tcAddress);
     hosts.push({
       id,
       default: config.defaultHost === id,
-      transport: 'wss',
-      endpoint: `wss://${entry.host}:${entry.port}/ws`,
+      transport: hasTailcat ? (entry.host ? 'wss+tailcat' : 'tailcat') : 'wss',
+      endpoint: entry.host ? `wss://${entry.host}:${entry.port}/ws` : `tailcat (port ${entry.port})`,
+      tailcat: hasTailcat,
       fingerprint: entry.fingerprint ? `${entry.fingerprint.slice(0, 23)}…` : null,
       credentialStorage: entry.credentialStorage ?? 'file',
       pairedAt: entry.pairedAt ?? null,
@@ -278,17 +281,20 @@ export function listConfiguredHosts(localSocketPath, env = process.env) {
   return { defaultHost: config.defaultHost, hosts };
 }
 
-export async function saveRemoteHost(name, { host, hosts, port, fingerprint, token, setDefault = false }, env = process.env) {
+export async function saveRemoteHost(name, { host, hosts, tcAddress, port, fingerprint, token, setDefault = false }, env = process.env) {
   const hostId = validateHostName(name);
   const normFp = normalizeFingerprint(fingerprint);
   if (!normFp) usage('Invalid SHA-256 certificate fingerprint.');
 
   const credentialStorage = await storeToken(hostId, token, env);
   const config = readConfig(env);
+  const existing = config.hosts[hostId];
   const uniqueHosts = [...new Set([host, ...(hosts ?? [])].filter(Boolean))];
+  const resolvedTc = tcAddress !== undefined ? (tcAddress || null) : (existing?.tcAddress ?? null);
   config.hosts[hostId] = {
-    host: uniqueHosts[0],
+    host: uniqueHosts[0] ?? null,
     hosts: uniqueHosts,
+    ...(resolvedTc ? { tcAddress: resolvedTc } : {}),
     port,
     fingerprint: normFp,
     credentialStorage,
@@ -299,10 +305,11 @@ export async function saveRemoteHost(name, { host, hosts, port, fingerprint, tok
 
   return {
     id: hostId,
-    host: uniqueHosts[0],
+    host: uniqueHosts[0] ?? null,
     hosts: uniqueHosts,
     port,
-    endpoint: `wss://${uniqueHosts[0]}:${port}/ws`,
+    endpoint: uniqueHosts[0] ? `wss://${uniqueHosts[0]}:${port}/ws` : `tailcat (port ${port})`,
+    tailcat: Boolean(resolvedTc),
     fingerprint: normFp,
     credentialStorage,
     default: config.defaultHost === hostId,
@@ -354,8 +361,9 @@ export async function resolveHostProfile(hostId, env = process.env) {
   return {
     id: hostId,
     type: 'remote',
-    host: entry.host,
+    host: entry.host ?? null,
     hosts: candidates,
+    tcAddress: entry.tcAddress ?? null,
     port: entry.port,
     fingerprint: entry.fingerprint,
     token,

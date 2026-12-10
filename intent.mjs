@@ -85,12 +85,13 @@ JSON data: { query, type, results: [...] }`],
 JSON data: { workspaceId, id, title, content, nextContentOffset }`],
   'host list': ['Show local and paired remote hosts.', '',
     'JSON data: { defaultHost, hosts: [{ id, default, transport, endpoint, fingerprint, credentialStorage? }] }'],
-  'host pair': ['Pair a remote Intent daemon over pinned WSS.', 'NAME [--stdin] [--address HOST] [--port PORT] [--fingerprint SHA256] [--use]',
+  'host pair': ['Pair a remote Intent daemon over pinned WSS (with optional Tailcat tunnel).', 'NAME [--stdin] [--address HOST] [--tc ADDR] [--port PORT] [--fingerprint SHA256] [--use]',
     `Prompts securely (or reads --stdin) for an intent://pair?... URI from \`intentd pair\` on the remote host.
 Verifies the TLS SHA-256 certificate fingerprint before sending credentials and stores the token securely.
-For manual pairing, pass --address, --port, and --fingerprint, then provide the token via prompt or --stdin.
+If the URI carries \`tc=\` (Tailcat tunnel address), the CLI saves it and falls back to Tailcat when direct addresses are unreachable (auto-locating or lazy-downloading a checksum-verified tailcat binary).
+For manual pairing, pass --address (and/or --tc), --port, and --fingerprint, then provide the token via prompt or --stdin.
 
-JSON data: { id, host, hosts, port, endpoint, fingerprint, credentialStorage, default, principal? }`],
+JSON data: { id, host, hosts, port, endpoint, tailcat, connectedVia, fingerprint, credentialStorage, default, principal? }`],
   'host use': ['Set the default host (local or a paired host).', 'NAME',
     'JSON data: { defaultHost }'],
   'host remove': ['Remove a paired remote host and delete its credential.', 'NAME',
@@ -715,21 +716,23 @@ const commands = {
   'host pair': {
     localConfigOnly: true,
     args: ['name'],
-    flags: ['stdin', 'address', 'port', 'fingerprint', 'use'],
+    flags: ['stdin', 'address', 'tc', 'port', 'fingerprint', 'use'],
     async run(_, values, [name], { json }) {
       const hostId = validateHostName(name);
-      const manual = Boolean(values.address || values.port || values.fingerprint);
+      const manual = Boolean(values.address || values.tc || values.port || values.fingerprint);
 
       let hosts;
+      let tcAddress;
       let port;
       let fingerprint;
       let token;
 
       if (manual) {
-        if (!values.address?.trim() || !values.fingerprint?.trim()) {
-          usage('Manual pairing requires --address, --fingerprint, and --port (default 5181).');
+        if ((!values.address?.trim() && !values.tc?.trim()) || !values.fingerprint?.trim()) {
+          usage('Manual pairing requires --address (or --tc), --fingerprint, and --port (default 5181).');
         }
-        hosts = values.address.split(',').map(h => h.trim()).filter(Boolean);
+        hosts = values.address ? values.address.split(',').map(h => h.trim()).filter(Boolean) : [];
+        tcAddress = values.tc?.trim() || undefined;
         port = values.port === undefined ? 5181 : parsePositiveInt(values.port, '--port', { max: 65535 });
         fingerprint = normalizeFingerprint(values.fingerprint);
         if (!fingerprint) usage('--fingerprint must be a valid SHA-256 hex fingerprint.');
@@ -762,6 +765,7 @@ const commands = {
         }
         const parsed = parsePairingUri(rawUri);
         hosts = parsed.hosts;
+        tcAddress = parsed.tcAddress ?? undefined;
         port = parsed.port;
         fingerprint = parsed.fingerprint;
         token = parsed.token;
@@ -770,8 +774,9 @@ const commands = {
       const probeClient = new DaemonClient({
         remote: {
           id: hostId,
-          host: hosts[0],
+          host: hosts[0] ?? null,
           hosts,
+          tcAddress: tcAddress ?? null,
           port,
           fingerprint,
           token,
@@ -785,10 +790,11 @@ const commands = {
           if (err instanceof CliError && err.exitCode !== 1) throw err;
           await probeClient.rpc('workspace.list', { limit: 1 }, 10000);
         }
-        const connectedHost = probeClient.connectedAddress ?? hosts[0];
+        const connectedHost = probeClient.connectedAddress ?? hosts[0] ?? null;
         const saved = await saveRemoteHost(hostId, {
           host: connectedHost,
           hosts,
+          tcAddress,
           port,
           fingerprint,
           token,
@@ -796,6 +802,7 @@ const commands = {
         });
         return {
           ...saved,
+          connectedVia: probeClient.connectedVia ?? 'direct',
           ...(principal?.role ? { principal: { id: principal.id ?? null, role: principal.role } } : {}),
         };
       } finally {
@@ -1307,7 +1314,7 @@ const COMMAND_FLAGS = [
   'tools', 'type', 'heading', 'position', 'status', 'lines',
   'repo-path', 'title', 'base', 'branch', 'pr', 'prompt',
   'plain-folder', 'skip-isolation',
-  'address', 'port', 'fingerprint', 'use',
+  'address', 'tc', 'port', 'fingerprint', 'use',
   'force', 'expected-version',
 ];
 
@@ -1362,6 +1369,7 @@ try {
       'plain-folder': { type: 'boolean' },
       'skip-isolation': { type: 'boolean' },
       address: { type: 'string' },
+      tc: { type: 'string' },
       port: { type: 'string' },
       fingerprint: { type: 'string' },
       use: { type: 'boolean' },
